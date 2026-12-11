@@ -55,6 +55,17 @@ if(CUDA AND NOT HIP)
 
     message(STATUS "CUDA version ${CUDA_VERSION} detected")
 
+    # Check compatible CUDA versions
+    if(CUDA_VERSION VERSION_LESS 8.0
+        OR (CUDA_VERSION VERSION_GREATER_EQUAL 12.5
+            AND CUDA_VERSION VERSION_LESS 13.0)
+        OR CUDA_VERSION VERSION_GREATER_EQUAL 13.3)
+        message(FATAL_ERROR
+            "CUDA ${CUDA_VERSION} is not supported by QUICK. "
+            "Use CUDA >= 8.0 and <= 12.4.1 for Hopper and older GPUs, "
+            "or CUDA >= 13.0 and < 13.3 for Blackwell GPUs.")
+    endif()
+
     set(QUICK_USER_ARCH "" CACHE STRING "Specify QUICK gpu architecture. Applicable for cuda and cudampi versions only. If empty, QUICK will be compiled for several architectures based on the CUDA toolkit version.")
 
     # note: need -disable-optimizer-constants for sm <= 7.0
@@ -106,21 +117,9 @@ if(CUDA AND NOT HIP)
             list(APPEND CUDA_NVCC_FLAGS -DUSE_LEGACY_ATOMICS)
             set(DISABLE_OPTIMIZER_CONSTANTS TRUE)          
 	    
-	elseif((${CUDA_VERSION} VERSION_GREATER_EQUAL 12.0) AND (${CUDA_VERSION} VERSION_LESS_EQUAL 12.6))
+	elseif((${CUDA_VERSION} VERSION_GREATER_EQUAL 12.0) AND (${CUDA_VERSION} VERSION_LESS 12.5))
             message(STATUS "Configuring QUICK for SM5.0, SM5.2, SM5.3, SM6.0, SM6.1, SM7.0, SM7.5, SM8.0, SM8.6, SM8.9 and SM9.0")
             list(APPEND CUDA_NVCC_FLAGS ${SM50FLAGS} ${SM52FLAGS} ${SM53FLAGS} ${SM60FLAGS} ${SM61FLAGS} ${SM70FLAGS} ${SM75FLAGS} ${SM80FLAGS} ${SM86FLAGS} ${SM89FLAGS} ${SM90FLAGS})
-            list(APPEND CUDA_NVCC_FLAGS -DUSE_LEGACY_ATOMICS)
-            set(DISABLE_OPTIMIZER_CONSTANTS TRUE)          
-
-	elseif((${CUDA_VERSION} VERSION_EQUAL 12.8))
-            message(STATUS "Configuring QUICK for SM5.0, SM5.2, SM5.3, SM6.0, SM6.1, SM7.0, SM7.5, SM8.0, SM8.6, SM8.9, SM9.0, SM10.0, and SM12.0")
-            list(APPEND CUDA_NVCC_FLAGS ${SM50FLAGS} ${SM52FLAGS} ${SM53FLAGS} ${SM60FLAGS} ${SM61FLAGS} ${SM70FLAGS} ${SM75FLAGS} ${SM80FLAGS} ${SM86FLAGS} ${SM89FLAGS} ${SM90FLAGS} ${SM100FLAGS} ${SM120FLAGS})
-            list(APPEND CUDA_NVCC_FLAGS -DUSE_LEGACY_ATOMICS)
-            set(DISABLE_OPTIMIZER_CONSTANTS TRUE)          
-
-	elseif((${CUDA_VERSION} VERSION_EQUAL 12.9))
-            message(STATUS "Configuring QUICK for SM5.0, SM5.2, SM5.3, SM6.0, SM6.1, SM7.0, SM7.5, SM8.0, SM8.6, SM8.9, SM9.0, SM10.0, SM12.0, and SM12.1")
-            list(APPEND CUDA_NVCC_FLAGS ${SM50FLAGS} ${SM52FLAGS} ${SM53FLAGS} ${SM60FLAGS} ${SM61FLAGS} ${SM70FLAGS} ${SM75FLAGS} ${SM80FLAGS} ${SM86FLAGS} ${SM89FLAGS} ${SM90FLAGS} ${SM100FLAGS} ${SM120FLAGS} ${SM121FLAGS})
             list(APPEND CUDA_NVCC_FLAGS -DUSE_LEGACY_ATOMICS)
             set(DISABLE_OPTIMIZER_CONSTANTS TRUE)          
 
@@ -128,11 +127,9 @@ if(CUDA AND NOT HIP)
             message(STATUS "Configuring QUICK for SM7.5, SM8.0, SM8.6, SM8.9, SM9.0, SM10.0, SM12.0, and SM12.1")
             list(APPEND CUDA_NVCC_FLAGS ${SM75FLAGS} ${SM80FLAGS} ${SM86FLAGS} ${SM89FLAGS} ${SM90FLAGS} ${SM100FLAGS} ${SM120FLAGS} ${SM121FLAGS})
             list(APPEND CUDA_NVCC_FLAGS -DUSE_LEGACY_ATOMICS)
-            set(DISABLE_OPTIMIZER_CONSTANTS TRUE)          
+            set(DISABLE_OPTIMIZER_CONSTANTS TRUE)
 
-	else()
-	    message(FATAL_ERROR "Error: Unsupported CUDA version. ${PROJECT_NAME} requires CUDA version >= 8.0 and <= 13.2.  Please upgrade your CUDA installation or disable building with CUDA.")
-	endif()
+        endif()
 
     else()
 
@@ -398,18 +395,30 @@ if(HIP)
 
         if("${QUICK_USER_ARCH}" STREQUAL "gfx90a")
             message(STATUS "Configuring QUICK for gfx90a")
-            list(APPEND AMD_HIP_FLAGS -DAMD_ARCH_GFX90a)
+            list(APPEND AMD_HIP_FLAGS -DAMD_ARCH_GFX90a -munsafe-fp-atomics)
             set(FOUND "TRUE")
         endif()
 
         if("${QUICK_USER_ARCH}" STREQUAL "gfx942")
             message(STATUS "Configuring QUICK for gfx942")
-            list(APPEND AMD_HIP_FLAGS -DAMD_ARCH_GFX90a)
+            list(APPEND AMD_HIP_FLAGS -DAMD_ARCH_GFX90a -munsafe-fp-atomics)
+            set(FOUND "TRUE")
+        endif()
+
+        if("${QUICK_USER_ARCH}" STREQUAL "gfx1100")
+            message(STATUS "Configuring QUICK for gfx1100")
+            list(APPEND AMD_HIP_FLAGS -DUSE_LEGACY_ATOMICS)
+            set(FOUND "TRUE")
+        endif()
+
+        if("${QUICK_USER_ARCH}" STREQUAL "gfx1201")
+            message(STATUS "Configuring QUICK for gfx1201")
+            list(APPEND AMD_HIP_FLAGS -DAMD_ARCH_GFX1201 -DUSE_LEGACY_ATOMICS)
             set(FOUND "TRUE")
         endif()
 
         if (NOT ${FOUND})
-            message(FATAL_ERROR "Invalid value for QUICK_USER_ARCH. Possible values are gfx908, gfx90a, gfx942.")
+            message(FATAL_ERROR "Invalid value for QUICK_USER_ARCH. Possible values are gfx908, gfx90a, gfx942, gfx1100, gfx1201.")
         endif()
     else()
         set(QUICK_USER_ARCH "gfx908")
@@ -430,6 +439,18 @@ if(HIP)
 
     string(REPLACE "\n" ";" HIPCC_VERSION_OUTPUT ${HIPCC_VERSION_OUTPUT})
     string(REGEX MATCH "rocm-([0-9]+).([0-9]+).([0-9]+)" _ "${HIPCC_VERSION_OUTPUT}")
+    if("${CMAKE_MATCH_1}" STREQUAL "")
+        # ROCm installed outside a versioned rocm-X.Y.Z directory (e.g. the pip SDK)
+        set(ROCM_VERSION_HEADER "${HIP_TOOLKIT_ROOT_DIR}/include/rocm-core/rocm_version.h")
+        if(EXISTS "${ROCM_VERSION_HEADER}")
+            file(STRINGS "${ROCM_VERSION_HEADER}" ROCM_VERSION_DEFINES REGEX "#define ROCM_VERSION_(MAJOR|MINOR|PATCH) ")
+            string(REGEX MATCH "MAJOR +([0-9]+);.*MINOR +([0-9]+);.*PATCH +([0-9]+)" _ "${ROCM_VERSION_DEFINES}")
+        else()
+            # the third field of the HIP version is a build number, not the ROCm patch release
+            string(REGEX MATCH "HIP version: ([0-9]+)\\.([0-9]+)" _ "${HIPCC_VERSION_OUTPUT}")
+            set(CMAKE_MATCH_3 0)
+        endif()
+    endif()
     set(HIP_VERSION_MAJOR ${CMAKE_MATCH_1})
     set(HIP_VERSION_MINOR ${CMAKE_MATCH_2})
     set(HIP_VERSION_PATCH ${CMAKE_MATCH_3})
@@ -450,6 +471,19 @@ if(HIP)
         message("************************************************************")
         message(STATUS "")
         message(FATAL_ERROR)
+    endif()
+
+    #  the AMDGPU backend can pick the return address s[30:31] as the scratch
+    #  pair for long branches in a large device function that is not a kernel
+    #  (ERint_vertical_spd, ERint_grad_vertical_spd), so the function returns
+    #  into its own body and the SPD ERI kernels hang or fault.
+    #  Route long branches through the register scavenger instead. The link
+    #  flag covers device code generated at the -fgpu-rdc link (libxc).
+    #  https://github.com/llvm/llvm-project/issues/224205
+    #  (seen with AMD clang 24 in ROCm 10.1; drop once fixed in supported ROCm)
+    if (${HIP_VERSION} VERSION_GREATER_EQUAL 6.2.1)
+        list(APPEND AMD_HIP_FLAGS -mllvm -amdgpu-long-branch-factor=0)
+        list(APPEND GPU_LD_FLAGS "SHELL:-mllvm -amdgpu-long-branch-factor=0")
     endif()
 
     list(APPEND CUDA_NVCC_FLAGS ${AMD_HIP_FLAGS})

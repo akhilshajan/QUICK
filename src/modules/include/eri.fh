@@ -4,7 +4,7 @@
 !                                                                     !
 ! Previous contributors: Yipu Miao, Xio He, Alessandro Genoni,        !
 !                         Ken Ayers & Ed Brothers                     !
-!                                                                     ! 
+!                                                                     !
 ! Copyright (C) 2021-2022 Merz lab                                    !
 ! Copyright (C) 2021-2022 Götz lab                                    !
 !                                                                     !
@@ -22,13 +22,13 @@ module quick_eri_cshell_module
 
    private
 #ifdef OSHELL
-   public :: getOshellEri, getOshellEriDC,  getOshellEriEnergy
+   public :: getOshellEri, getOshellEriDC,  getOshellEriEnergy, getOshellEriDCPairs
 #else
    public :: cshell ! Should be private, but we still need this for deprecated
                     ! subroutines such as addInt in shell.f90
-   public :: getCshellEri, getCshellEriDC, getCshellEriEnergy
+   public :: getCshellEri, getCshellEriDC, getCshellEriEnergy, getCshellEriDCPairs
    public :: getEriPrecomputables
-#endif 
+#endif
 
 #ifdef OSHELL
 interface getOshellEri
@@ -38,6 +38,9 @@ end interface getOshellEri
 interface getOshellEriDC
   module procedure get_oshell_eridc
 end interface getOshellEriDC
+interface getOshellEriDCPairs
+  module procedure get_oshell_eridc_pairs
+end interface getOshellEriDCPairs
 
 interface getOshellEriEnergy
   module procedure get_oshell_eri_energy
@@ -55,6 +58,9 @@ end interface getCshellEri
 interface getCshellEriDC
   module procedure get_cshell_eridc
 end interface getCshellEriDC
+interface getCshellEriDCPairs
+  module procedure get_cshell_eridc_pairs
+end interface getCshellEriDCPairs
 
 interface getCshellEriEnergy
   module procedure get_cshell_eri_energy
@@ -69,12 +75,12 @@ contains
  !-----------------------------------------------------------------
  ! This subroutine computes precomputable quantities given by
  ! HGP equations 8, 9 and 15. The resulting quantities are
- ! stored in Apri, Ppri and Kpri. Additionally we compute Xcoeff 
- ! which is a combined coefficient for two indices (a product of 
+ ! stored in Apri, Ppri and Kpri. Additionally we compute Xcoeff
+ ! which is a combined coefficient for two indices (a product of
  ! Kpri and normalized coefficients).
  ! See HGP paper for equations and APPENDIX: COMPUTER IMPLEMENTATION
- ! section: 
- ! Head‐Gordon, M.; Pople, J. A. A Method for Two‐electron 
+ ! section:
+ ! Head‐Gordon, M.; Pople, J. A. A Method for Two‐electron
  ! Gaussian Integral and Integral Derivative Evaluation Using
  ! Recurrence Relations. J. Chem. Phys. 1988, 89, 5777–5786.
  !__________________________________________________________________
@@ -204,7 +210,7 @@ subroutine get_cshell_eri(II_arg)
    double precision testtmp,cutoffTest
    integer II_arg
    integer :: II, JJ, KK, LL, NBI1, NBI2, NBJ1, NBJ2, NBK1, NBK2, NBL1, NBL2
-   
+
    common /hrrstore/II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
 
    II = II_arg
@@ -225,7 +231,7 @@ subroutine get_cshell_eri(II_arg)
             ! ignore the calculation to save computation time
 
             if ( cutoffTest * DNmax  .gt. quick_method%integralCutoff ) &
-#ifdef OSHELL 
+#ifdef OSHELL
                 call oshell
 #else
                 call cshell
@@ -263,7 +269,6 @@ subroutine get_cshell_eridc(II_arg)
       testtmp = Ycutoff(II,JJ)
       do KK = II,jshell
          do LL = KK,jshell
-
           cutoffTest = testtmp * Ycutoff(KK,LL)
           if (cutoffTest .gt. quick_method%integralCutoff) then
             DNmax =  max(4.0d0*cutmatrix(II,JJ), &
@@ -281,7 +286,7 @@ subroutine get_cshell_eridc(II_arg)
             .or.(dcconnect(JJ,LL).eq.1.and.(cutmatrix(II,KK)*cutoffTest).gt.quick_method%integralCutoff) &
             .or.(dcconnect(II,LL).eq.1.and.(cutmatrix(JJ,KK)*cutoffTest).gt.quick_method%integralCutoff) &
             .or.(dcconnect(JJ,KK).eq.1.and.(cutmatrix(II,LL)*cutoffTest).gt.quick_method%integralCutoff))then
-#ifdef OSHELL 
+#ifdef OSHELL
                 call oshell
 #else
                 call cshell
@@ -298,6 +303,175 @@ end subroutine get_cshell_eridc
 #endif
 
 
+!------------------------------------------------
+! Divide and conquer two-electron part over the shell-pair list.
+!
+! Visits exactly the shell quartets get_*_eridc computes, (II JJ|KK LL)
+! with II <= JJ, KK <= LL, II <= KK, but as bra pair x ket pair from
+! quick_spl instead of four loops over all shells, and with the
+! primitive-pair data of the two pairs read from quick_spl (spl_active).
+! The selection tests are the ones of get_*_eridc, with the pair bounds
+! in place of Ycutoff (equal by construction), so the same quartets are
+! computed; only the order of the additions into o differs.
+!
+! Kets are sorted by Q, largest first, so the ket loop stops at the first
+! pair for which no remaining test can pass: Q_IJ Q_KL must exceed the
+! cutoff, and Q_IJ Q_KL DNmax with DNmax <= 4 max(cutmatrix).
+!
+! Bra pairs pfirst, pfirst+pstride, ... are done, so ranks can share them.
+!------------------------------------------------
+#ifdef OSHELL
+subroutine get_oshell_eridc_pairs(pfirst, pstride)
+#else
+subroutine get_cshell_eridc_pairs(pfirst, pstride)
+#endif
+   use quick_basis_module, only: quick_basis, cutmatrix, dnmax
+   use quick_method_module, only: quick_method
+   use quick_divcon_module, only: dcconnect
+   use quick_shellpair_module, only: quick_spl, spl_active, spl_pij, spl_pkl
+   use quick_cfmm_module, only: cfmm_filter, cfmm_home, cfmm_nquart, near_ptr, near_list, &
+                                cfmm_hp_ptr, cfmm_hp_list
+   use quick_dnc_screen_module, only: scr_on, scr_dmax, scr_dpair, scr_conn, scr_set_bra, scr_clear_bra, scr_d, scr_c, &
+        scr_stats, scr_n_visit, scr_n_schwarz, scr_n_comp, scr_n_jonly, scr_n_konly, scr_n_both
+   implicit none
+
+   integer, intent(in) :: pfirst, pstride
+   double precision :: cutoffTest, qbra, thresh, dmaxall, cut
+   double precision :: dij, dkl, dik, dil, djk, djl
+   logical :: cij, ckl, cik, cil, cjk, cjl, done, needj, needk
+   integer :: p, q, a, kn, kq
+   integer :: II, JJ, KK, LL, NBI1, NBI2, NBJ1, NBJ2, NBK1, NBK2, NBL1, NBL2
+   common /hrrstore/II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
+
+   cut = quick_method%integralCutoff
+   ! Screening data: with scr_on, per shell pair on the DnC patterns
+   ! (quick_dnc_screen_module); otherwise the dense cutmatrix/dcconnect.
+   if (scr_on) then
+      dmaxall = scr_dmax
+   else
+      dmaxall = maxval(cutmatrix)
+   endif
+   if (dmaxall <= 0.0d0) return       ! zero (delta) density: nothing to add
+   thresh = cut / min(1.0d0, 4.0d0*dmaxall)
+
+   spl_active = .true.
+   do p = pfirst, quick_spl%npair, pstride
+      II = quick_spl%ish(p)
+      JJ = quick_spl%jsh(p)
+      qbra = quick_spl%q(p)
+      spl_pij = p
+      if (scr_on) then
+         call scr_set_bra(quick_basis%katom(II), quick_basis%katom(JJ))
+         dij = scr_dpair(p)
+         cij = scr_conn(p)
+      else
+         dij = cutmatrix(II,JJ)
+         cij = dcconnect(II,JJ) == 1
+      endif
+      if (cfmm_filter) then
+         ! CFMM: far quartets come from the multipole far field, so only the
+         ! pairs homed on the bra's near atoms are visited. Each atom's pairs
+         ! are in descending Schwarz order, so the early exit applies per atom
+         ! and the quartets computed are exactly those of the full loop.
+         a = cfmm_home(p)
+         do kn = near_ptr(a), near_ptr(a+1)-1
+            do kq = cfmm_hp_ptr(near_list(kn)), cfmm_hp_ptr(near_list(kn)+1)-1
+               call one_ket(cfmm_hp_list(kq), done)
+               if (done) exit
+            enddo
+         enddo
+      else
+         do q = 1, quick_spl%npair
+            call one_ket(q, done)
+            if (done) exit
+         enddo
+      endif
+   enddo
+   spl_active = .false.
+   if (scr_on) call scr_clear_bra()
+
+contains
+
+   ! Screen and compute the quartet (bra p | ket qq). done: the Schwarz
+   ! bound has fallen below the threshold, so no later ket in this
+   ! (descending) list can pass either.
+   subroutine one_ket(qq, done)
+      integer, intent(in) :: qq
+      logical, intent(out) :: done
+
+      done = .false.
+      if (scr_stats) scr_n_visit = scr_n_visit + 1
+      cutoffTest = qbra * quick_spl%q(qq)
+      if (cutoffTest <= thresh) then
+         done = .true.
+         return
+      endif
+      KK = quick_spl%ish(qq)
+      if (KK < II) return
+      LL = quick_spl%jsh(qq)
+      if (cutoffTest .le. cut) return
+      if (scr_stats) scr_n_schwarz = scr_n_schwarz + 1
+
+      if (scr_on) then
+         dkl = scr_dpair(qq)
+         ckl = scr_conn(qq)
+         dik = scr_d(1, II, KK)
+         dil = scr_d(1, II, LL)
+         djk = scr_d(2, JJ, KK)
+         djl = scr_d(2, JJ, LL)
+         cik = scr_c(1, KK)
+         cil = scr_c(1, LL)
+         cjk = scr_c(2, KK)
+         cjl = scr_c(2, LL)
+      else
+         dkl = cutmatrix(KK,LL)
+         ckl = dcconnect(KK,LL) == 1
+         dik = cutmatrix(II,KK)
+         dil = cutmatrix(II,LL)
+         djk = cutmatrix(JJ,KK)
+         djl = cutmatrix(JJ,LL)
+         cik = dcconnect(II,KK) == 1
+         cil = dcconnect(II,LL) == 1
+         cjk = dcconnect(JJ,KK) == 1
+         cjl = dcconnect(JJ,LL) == 1
+      endif
+      DNmax = max(4.0d0*dij, 4.0d0*dkl, dil, dik, djk, djl)
+      ! Coulomb terms: J_ij from P_kl and J_kl from P_ij; exchange terms:
+      ! the four cross products. The quartet is computed if either is.
+      needj = (cij .and. (4.0d0*dkl*cutoffTest).gt.cut) &
+         .or. (ckl .and. (4.0d0*dij*cutoffTest).gt.cut)
+      needk = (cik .and. (djl*cutoffTest).gt.cut) &
+         .or. (cjl .and. (dik*cutoffTest).gt.cut) &
+         .or. (cil .and. (djk*cutoffTest).gt.cut) &
+         .or. (cjk .and. (dil*cutoffTest).gt.cut)
+      if (needj .or. needk) then
+         if (scr_stats) then
+            scr_n_comp = scr_n_comp + 1
+            if (needj .and. needk) then
+               scr_n_both = scr_n_both + 1
+            else if (needj) then
+               scr_n_jonly = scr_n_jonly + 1
+            else
+               scr_n_konly = scr_n_konly + 1
+            endif
+         endif
+         spl_pkl = qq
+         cfmm_nquart = cfmm_nquart + 1
+#ifdef OSHELL
+         call oshell
+#else
+         call cshell
+#endif
+      endif
+   end subroutine one_ket
+
+#ifdef OSHELL
+end subroutine get_oshell_eridc_pairs
+#else
+end subroutine get_cshell_eridc_pairs
+#endif
+
+
 ! Vertical Recursion by Xiao HE 07/07/07 version
 #ifdef OSHELL
 subroutine oshell
@@ -309,6 +483,8 @@ subroutine cshell
    use quick_method_module, only: quick_method
    use quick_params_module, only: Sumindex
    use quick_molspec_module, only: xyz
+   use quick_shellpair_module, only: quick_spl, spl_active, spl_pij, spl_pkl
+   use iso_fortran_env, only: int64
 
    implicit none
 
@@ -328,12 +504,25 @@ subroutine cshell
 
    double precision :: Qtemp(3),WQtemp(3),Ptemp(3),WPtemp(3)
    integer :: II,JJ,KK,LL
+   ! primitive pairs of the bra and ket shell pair in quick_spl, when the
+   ! pair-list driver is running (spl_active); otherwise the dense tables
+   integer(int64) :: qij, qkl, pbij, pbkl
+   integer :: kpi, kpk
 
    common /hrrstore/II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
    COMMON /VRRcom/Qtemp,WQtemp,CDtemp,ABcom,Ptemp,WPtemp,ABtemp,CDcom,ABCDtemp
    COMMON /COM1/RA,RB,RC,RD
 
    onthefly = dc_eri_onthefly()
+   ! Primitive-pair data: from quick_spl when the pair-list driver is running
+   ! (spl_active), else recomputed on the fly (onthefly), else the dense
+   ! tables. prim_index(spl, p, ips, jps, kprim) = poff(p) + (jps-1)*kprim + ips
+   if (spl_active) then
+      pbij = quick_spl%poff(spl_pij)
+      pbkl = quick_spl%poff(spl_pkl)
+      kpi = quick_basis%kprim(II)
+      kpk = quick_basis%kprim(KK)
+   endif
 
    do M=1,3
       RA(M)=xyz(M,quick_basis%katom(II))
@@ -365,8 +554,8 @@ subroutine cshell
    NNA=sumindex(NII1-1)+1
    NNC=sumindex(NKK1-1)+1
 
-   !The summation of the highest angular momentum number 
-   !of each shell. 
+   !The summation of the highest angular momentum number
+   !of each shell.
    NABCD=NII2+NJJ2+NKK2+NLL2
    ITT=0
 
@@ -379,16 +568,20 @@ subroutine cshell
       do III=1,quick_basis%kprim(II)
          Nprii=quick_basis%kstart(II)+III-1
          !For NpriI and NpriJ primitives, we calculate the following quantities
-         if (onthefly) then
+         if (spl_active) then
+            qij = pbij + int(JJJ-1,int64)*kpi + III
+            AB = quick_spl%Apri(qij)
+            cutoffprim1 = dnmax*quick_spl%cutprim(qij)
+         else if (onthefly) then
             call eri_onthefly_pair(II,III,JJ,JJJ,AB,P)
          else
             AB=Apri(Nprii,Nprij)    ! AB = Apri = expo(NpriI)+expo(NpriJ). Eqn 8 of HGP.
+            ! This is term is required for Eqn 6 of HGP. Not used on the
+            ! on-the-fly path -- cutprim isn't computed/allocated there, see
+            ! the keepprim gate below.
+            cutoffprim1=dnmax*cutprim(Nprii,Nprij)
          endif
          ABtemp=0.5d0/AB         ! ABtemp = 1/(2Apri) = 1/2(expo(NpriI)+expo(NpriJ))
-         ! This is term is required for Eqn 6 of HGP. Dropped on the
-         ! on-the-fly path -- cutprim isn't computed/allocated there, see
-         ! the keepprim gate below.
-         if (.not. onthefly) cutoffprim1=dnmax*cutprim(Nprii,Nprij)
 
          do M=1,3
             !Eqn 9 of HGP
@@ -397,7 +590,11 @@ subroutine cshell
             ! ->  ------>       expo(I)*xyz(I)+expo(J)*xyz(J)
             ! P = P'(I,J)  = ------------------------------
             !                       expo(I) + expo(J)
-            if (.not. onthefly) P(M)=Ppri(M,Nprii,Nprij)
+            if (spl_active) then
+               P(M)=quick_spl%Ppri(M,qij)
+            else if (.not. onthefly) then
+               P(M)=Ppri(M,Nprii,Nprij)
+            endif
 
             !Multiplication of Eqns 9  by Eqn 8 of HGP..
             !                        -->            -->
@@ -406,7 +603,7 @@ subroutine cshell
             !                  expo(I) + expo(J)
             AAtemp(M)=P(M)*AB
 
-            !Requires for HGP Eqn 6. 
+            !Requires for HGP Eqn 6.
             ! ----->   ->  ->
             ! Ptemp  = P - A
             Ptemp(M)=P(M)-RA(M)
@@ -423,13 +620,18 @@ subroutine cshell
                Nprik=quick_basis%kstart(KK)+KKK-1
 
                ! prim cutoff: cutoffprim(I,J,K,L) = dnmax * cutprim(I,J) * cutprim(K,L)
-               ! Dropped entirely on the on-the-fly path (cutprim isn't
-               ! computed/allocated there) -- relies on the shell-level
-               ! Ycutoff/cutmatrix screening in get_cshell_eri/get_oshell_eri
-               ! instead, so every primitive quartet is kept, which keeps
-               ! this loop's ITT count in lockstep with iclass_cshell/
-               ! iclass_oshell's identical gate.
-               if (onthefly) then
+               ! On the on-the-fly path every primitive quartet is kept
+               ! (cutprim isn't computed/allocated there) -- relies on the
+               ! shell-level Ycutoff/cutmatrix screening in get_cshell_eri/
+               ! get_oshell_eri instead. The pair-list path keeps the
+               ! primitive screening with its own per-pair cutprim. Either
+               ! way the gate is identical to iclass_cshell/iclass_oshell's,
+               ! which keeps the two ITT counts in lockstep.
+               if (spl_active) then
+                  qkl = pbkl + int(LLL-1,int64)*kpk + KKK
+                  cutoffprim=cutoffprim1*quick_spl%cutprim(qkl)
+                  keepprim = (cutoffprim.gt.quick_method%primLimit)
+               else if (onthefly) then
                   keepprim = .true.
                else
                   cutoffprim=cutoffprim1*cutprim(Nprik,Npril)
@@ -439,13 +641,15 @@ subroutine cshell
 
                   !Nita quantity of HGP Eqn 10. This is same as
                   !zita (AB) above.
-                  if (onthefly) then
+                  if (spl_active) then
+                     CD=quick_spl%Apri(qkl)
+                  else if (onthefly) then
                      call eri_onthefly_pair(KK,KKK,LL,LLL,CD,Q)
                   else
                      CD=Apri(Nprik,Npril)  ! CD = Apri = expo(NpriK) + expo(NpriL)
                   endif
 
-                  !First term of HGP Eqn 12 without sqrt. 
+                  !First term of HGP Eqn 12 without sqrt.
                   ABCD=AB+CD            ! ABCD = expo(NpriI)+expo(NpriJ)+expo(NpriK)+expo(NpriL)
 
                   !First term of HGP Eqn 13.
@@ -456,12 +660,12 @@ subroutine cshell
 
                   RPQ=0.0d0
 
-                  !First term of HGP Eqn 12 with sqrt. 
+                  !First term of HGP Eqn 12 with sqrt.
                   !              _______________________________
                   ! ABCDxiao = \/expo(I)+expo(J)+expo(K)+expo(L)
                   ABCDxiao=dsqrt(ABCD)
 
-                  !Not sure why we calculate the following. 
+                  !Not sure why we calculate the following.
                   CDtemp=0.5d0/CD       ! CDtemp =  1/2(expo(NpriK)+expo(NpriL))
 
                   !These terms are required for HGP Eqn 6.
@@ -476,15 +680,19 @@ subroutine cshell
 
                   do M=1,3
 
-                     !Calculate Q of HGP 10, which is same as P above. 
+                     !Calculate Q of HGP 10, which is same as P above.
                      ! Q' is the weighting center of NpriK and NpriL
                      !                           --->           --->
                      ! ->  ------>       expo(K)*xyz(K)+expo(L)*xyz(L)
                      ! Q = P'(K,L)  = ------------------------------
                      !                       expo(K) + expo(L)
-                     if (.not. onthefly) Q(M)=Ppri(M,Nprik,Npril)
+                     if (spl_active) then
+                        Q(M)=quick_spl%Ppri(M,qkl)
+                     else if (.not. onthefly) then
+                        Q(M)=Ppri(M,Nprik,Npril)
+                     endif
 
-                     !HGP Eqn 10. 
+                     !HGP Eqn 10.
                      ! W' is the weight center for NpriI,NpriJ,NpriK and NpriL
                      !                --->             --->             --->            --->
                      ! ->     expo(I)*xyz(I) + expo(J)*xyz(J) + expo(K)*xyz(K) +expo(L)*xyz(L)
@@ -498,7 +706,7 @@ subroutine cshell
                      XXXtemp=P(M)-Q(M)
                      RPQ=RPQ+XXXtemp*XXXtemp
 
-                     !Not sure why we need the next two terms. 
+                     !Not sure why we need the next two terms.
                      ! ---->   ->  ->
                      ! Qtemp = Q - K
                      Qtemp(M)=Q(M)-RC(M)
@@ -513,7 +721,7 @@ subroutine cshell
                      WPtemp(M)=W(M)-P(M)
                   enddo
 
-                  !HGP Eqn 13. 
+                  !HGP Eqn 13.
                   !             ->  -> 2
                   ! T = ROU * | P - Q|
                   T=RPQ*ROU
@@ -527,7 +735,7 @@ subroutine cshell
 #endif
                   !Go through all m values, obtain Fm values from FM array we
                   !just computed and calculate quantities required for HGP Eqn
-                  !12. 
+                  !12.
                   do iitemp=0,NABCD
                      ! Yxiaotemp(1,1,iitemp) is the starting point of recurrsion
                      Yxiaotemp(1,1,iitemp)=FM(iitemp)/ABCDxiao
@@ -586,7 +794,8 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
    use quick_method_module, only: quick_method
    use quick_molspec_module, only: xyz
    use quick_constants_module, only: X0
-   use ISO_FORTRAN_ENV, only: int32
+   use quick_shellpair_module, only: quick_spl, spl_active, spl_pij, spl_pkl
+   use ISO_FORTRAN_ENV, only: int32, int64
 
    implicit none
 
@@ -606,7 +815,7 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
    double precision :: DENSEKIA, DENSEKJA, DENSELJA, DENSELIA
    double precision :: DENSEKIB, DENSEKJB, DENSELJB, DENSELIB
    double precision :: DENSEJIA, DENSEJIB, DENSEJJA, DENSEJJB, DENSEIIA, DENSEIIB
-   
+
    double precision store(120,120)
    INTEGER NA(3),NB(3),NC(3),ND(3)
    double precision P(3),Q(3),W(3),KAB,KCD
@@ -626,6 +835,8 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
    COMMON /COM4/P,Q,W
    COMMON /COM5/FM
    integer(int32) :: A, B
+   integer(int64) :: qij, qkl, pbij, pbkl, xbij, xbkl
+   integer :: kpi, kpk
    integer II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
    common /xiaostore/store
    common /hrrstore/II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
@@ -657,6 +868,20 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
 
    NABCDTYPE=(NII2+NJJ2)*10+(NKK2+NLL2)
 
+   ! Offsets into quick_spl, as prim_index / x_index compute them, hoisted
+   ! out of the primitive loops: x_index adds the angular slot times the
+   ! pair's primitive-pair count to the pair's Xcoeff offset.
+   if (spl_active) then
+      kpi = quick_basis%kprim(II)
+      kpk = quick_basis%kprim(KK)
+      pbij = quick_spl%poff(spl_pij)
+      pbkl = quick_spl%poff(spl_pkl)
+      xbij = quick_spl%xoff(spl_pij) + int((J-NJJ1)*quick_spl%ni(spl_pij) + (I-NII1), int64) &
+             * int(kpi*quick_basis%kprim(JJ), int64)
+      xbkl = quick_spl%xoff(spl_pkl) + int((L-NLL1)*quick_spl%ni(spl_pkl) + (K-NKK1), int64) &
+             * int(kpk*quick_basis%kprim(LL), int64)
+   endif
+
    NABCD=NII2+NJJ2+NKK2+NLL2
    itt = 0
    do JJJ=1,quick_basis%kprim(JJ)
@@ -665,10 +890,14 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
       do III=1,quick_basis%kprim(II)
          Nprii=quick_basis%kstart(II)+III-1
 
-         !X0 = 2.0d0*(PI)**(2.5d0), constants for HGP 15 
+         !X0 = 2.0d0*(PI)**(2.5d0), constants for HGP 15
          ! multiplied twice for KAB and KCD
 
-         if (onthefly) then
+         if (spl_active) then
+            qij = int(JJJ-1,int64)*kpi + III
+            X2=X0*quick_spl%Xcoeff(xbij + qij)
+            cutoffprim1=dnmax*quick_spl%cutprim(pbij + qij)
+         else if (onthefly) then
             X2=X0*eri_onthefly_xcoeff(II,III,JJ,JJJ,I,J)
          else
             X2=X0*quick_basis%Xcoeff(Nprii,Nprij,I,J)
@@ -680,11 +909,15 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
 
             do KKK=1,quick_basis%kprim(KK)
                Nprik=quick_basis%kstart(KK)+KKK-1
-               ! Same always-pass gate as cshell/oshell under onthefly --
-               ! this ITT sequence must stay in lockstep with theirs (see
-               ! the long comment in cshell/oshell), or Yxiao/X44 end up
-               ! multiplied against the wrong primitive-quartet pairing.
-               if (onthefly) then
+               ! Same gate as cshell/oshell -- this ITT sequence must stay in
+               ! lockstep with theirs (see the comment in cshell/oshell), or
+               ! Yxiao/X44 end up multiplied against the wrong primitive-
+               ! quartet pairing.
+               if (spl_active) then
+                  qkl = int(LLL-1,int64)*kpk + KKK
+                  cutoffprim=cutoffprim1*quick_spl%cutprim(pbkl + qkl)
+                  keepprim = (cutoffprim.gt.quick_method%primLimit)
+               else if (onthefly) then
                   keepprim = .true.
                else
                   cutoffprim=cutoffprim1*cutprim(Nprik,Npril)
@@ -695,7 +928,9 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
                   itt = itt+1
                   !This is the KAB x KCD value reqired for HGP 12.
                   !itt is the m value.
-                  if (onthefly) then
+                  if (spl_active) then
+                     X44(ITT) = X2*quick_spl%Xcoeff(xbkl + qkl)
+                  else if (onthefly) then
                      X44(ITT) = X2*eri_onthefly_xcoeff(KK,KKK,LL,LLL,K,L)
                   else
                      X44(ITT) = X2*quick_basis%Xcoeff(Nprik,Npril,K,L)
@@ -706,7 +941,7 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
       enddo
    enddo
 
-   !Here we complete HGP 12. 
+   !Here we complete HGP 12.
    do MM2=NNC,NNCD
       do MM1=NNA,NNAB
          Ytemp=0.0d0
@@ -717,8 +952,8 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
       enddo
    enddo
 
-!Get the start and end basis numbers for each angular momentum. 
-!For eg. Qsbasis and Qfbasis are 1 and 3 for P basis. 
+!Get the start and end basis numbers for each angular momentum.
+!For eg. Qsbasis and Qfbasis are 1 and 3 for P basis.
    NBI1=quick_basis%Qsbasis(II,I)
    NBI2=quick_basis%Qfbasis(II,I)
    NBJ1=quick_basis%Qsbasis(JJ,J)
@@ -736,7 +971,7 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
    if((max(I,J,K,L).eq.2.and.(J.ne.0.or.L.ne.0)).or.(max(I,J,K,L).ge.3))IJKLtype=999
 
 !quick_basis%ksumtype array has a cumulative sum of number of components of all
-!shells 
+!shells
    III1=quick_basis%ksumtype(II)+NBI1
    III2=quick_basis%ksumtype(II)+NBI2
    JJJ1=quick_basis%ksumtype(JJ)+NBJ1
@@ -745,6 +980,8 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
    KKK2=quick_basis%ksumtype(KK)+NBK2
    LLL1=quick_basis%ksumtype(LL)+NBL1
    LLL2=quick_basis%ksumtype(LL)+NBL2
+
+   ! block-sparse digestion alongside the dense one (divide and conquer)
 
    if (quick_method%nodirect) then
 #ifdef COMPILE_AOINT
@@ -827,6 +1064,9 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
                   do LLL=LLL1,LLL2
                      call hrrwhole
 #ifdef OSHELL
+#else
+#endif
+#ifdef OSHELL
                      DENSELK=quick_qm_struct%dense(LLL,KKK)+quick_qm_struct%denseb(LLL,KKK)
                      DENSEJI=quick_qm_struct%dense(JJJ,III)+quick_qm_struct%denseb(JJJ,III)
 
@@ -889,6 +1129,9 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
                   do LLL=max(KKK,LLL1),LLL2
                      if(III.LT.KKK)then
                         call hrrwhole
+#ifdef OSHELL
+#else
+#endif
                           !write(*,*) Y,III,JJJ,KKK,LLL
                         if(III.lt.JJJ.and.KKK.lt.LLL)then
 #ifdef OSHELL
@@ -1081,6 +1324,9 @@ subroutine iclass_cshell(I,J,K,L,NNA,NNC,NNAB,NNCD)
                      else
                         if(JJJ.LE.LLL)then
                            call hrrwhole
+#ifdef OSHELL
+#else
+#endif
                            !   write(*,*) Y, III,JJJ,KKK,LLL
                            if(III.eq.JJJ.and.III.eq.KKK.and.III.eq.LLL)then
 #ifdef OSHELL

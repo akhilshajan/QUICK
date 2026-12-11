@@ -118,6 +118,10 @@ module quick_method_module
         logical :: mfccchg = .false.   ! read per-residue charge overrides (MFCCCHG)
         logical :: densdiis = .false.  ! DnC: Pulay mixing on the density instead
                                        ! of Fock DIIS on FDS-SDF (DENSDIIS)
+        logical :: pairlist = .false.  ! DnC HF: shell-pair list and pattern screening (PAIRLIST)
+        logical :: cfmm = .false.      ! DnC HF: CFMM far-field Coulomb (CFMM); implies PAIRLIST
+        integer :: cfmm_l = -1         ! its multipole order (CFMM_L=n); -1: default
+        integer :: cfmm_mem = -1       ! MB allowed for stored moments (CFMM_MEM=n); -1: default
 
         ! this part is about ECP
         logical :: ecp                 ! ECP
@@ -181,10 +185,10 @@ module quick_method_module
         logical :: scf_conv      = .false.
         logical :: allow_bad_scf        = .false.
         logical :: diffuse_basis_funcs = .false.    ! if basis set contains diffuse functions
-        logical :: coarse_cutoff = .false.          ! use coarse cutoffs in SCF and gradient 
+        logical :: coarse_cutoff = .false.          ! use coarse cutoffs in SCF and gradient
         logical :: tight_cutoff  = .false.          ! use coarse cutoffs in SCF and gradient
 
-        logical :: usedlfind                     = .true.   ! DL-Find used as default optimizer  
+        logical :: usedlfind                     = .true.   ! DL-Find used as default optimizer
         integer :: dlfind_iopt                   = 3        ! type of optimisation algorithm
         integer :: dlfind_icoord                 = 3        ! type of internal coordinates
 
@@ -302,6 +306,10 @@ module quick_method_module
             call MPI_BCAST(self%mfccrpt,1,mpi_logical,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%mfccchg,1,mpi_logical,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%densdiis,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%pairlist,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%cfmm,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%cfmm_l,1,mpi_integer,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%cfmm_mem,1,mpi_integer,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%ifragbasis,1,mpi_integer,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%iSG,1,mpi_integer,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%iscf,1,mpi_integer,0,quick_comm,quick_mpi_error)
@@ -437,7 +445,7 @@ module quick_method_module
                 elseif(self%MPW91PW91) then
                     write(io,'(" DENSITY FUNCTIONAL = MPW91PW91")')
                 endif
-                
+
             else if (self%SEDFT) then
                 write(io,'(" METHOD = SEMI-EMPIRICAL DENSTITY FUNCTIONAL THEORY")')
             endif
@@ -473,6 +481,18 @@ module quick_method_module
             if (self%mfccrpt) write(io,'(" REUSE ONE MFCC FRAGMENT SCF PER REPEATED SPECIES (RPT) ")')
             if (self%mfccchg) write(io,'(" PER-RESIDUE CHARGE OVERRIDES FROM <stem>.charges (MFCCCHG) ")')
             if (self%densdiis) write(io,'(" DIIS ON THE DENSITY RESIDUAL (DIVIDE AND CONQUER) ")')
+            if (self%pairlist) write(io,'(" SHELL-PAIR LIST AND PATTERN SCREENING (DIVIDE AND CONQUER) ")')
+            if (self%cfmm .and. self%unrst) write(io,'(" CFMM: closed-shell HF only; not used for this", &
+                 &" open-shell job (the shell-pair list and pattern screening are) ")')
+            if (self%cfmm .and. (self%opt .or. self%grad .or. self%freq)) write(io,'(" CFMM: serves", &
+                 &" single-point energies; not used with gradients, optimizations or frequencies ")')
+            if (self%cfmm) then
+               if (self%cfmm_l >= 0) then
+                  write(io,'(" CFMM FAR-FIELD COULOMB (DIVIDE AND CONQUER), ORDER L = ",i0)') self%cfmm_l
+               else
+                  write(io,'(" CFMM FAR-FIELD COULOMB (DIVIDE AND CONQUER) ")')
+               endif
+            endif
 
             if (self%FMM)  write(io,'(" FAST MULTIPOLE METHOD = TRUE ")')
 
@@ -490,7 +510,7 @@ module quick_method_module
             if (self%writeqmdata) write(io,'(" EXPORTING BASIS/MO/SCF DATA TO QMDATA FILE")')
             if (self%readSAD)   write(io,'(" READ SAD GUESS FROM FILE")')
             if (self%writeSAD)   write(io,'(" WRITE SAD GUESS TO FILE")')
-    
+
             if (self%zmat)      write(io,'(" Z-MATRIX CONSTRUCTION")')
             if (self%dipole)    write(io,'(" DIPOLE")')
             if (self%ecp)       write(io,'(" ECP BASIS SET")')
@@ -551,7 +571,7 @@ module quick_method_module
               else
                 call PrtErr(OUTFILEHANDLE, 'The keyword vdw_radii has unknown value. Please use either BONDI or TC.')
                 call quick_exit(OUTFILEHANDLE,1)
-                
+
               end if
             end if
 
@@ -592,7 +612,7 @@ module quick_method_module
 
             ! additional DIVCON options
             if (self%BEoff)  write(io,'(" NO ELIMINATION OF EMBEDDED SUBSYSTEM IN DIVCON ")')
-            if (self%QCint)   write(io,'(" PRINT DIVCON FRAGMENT INTEGRALS IN QISKIT FORMAT ")') 
+            if (self%QCint)   write(io,'(" PRINT DIVCON FRAGMENT INTEGRALS IN QISKIT FORMAT ")')
 
             ! computing cycles
             write(io,'(" MAX SCF CYCLES = ",i6)') self%iscf
@@ -674,6 +694,24 @@ module quick_method_module
             ! fragment has an odd electron count and cannot be solved at all.
             if (found_keyword(keyWD,'MFCCCHG'))    self%mfccchg=.true.
             if (found_keyword(keyWD,'DENSDIIS'))   self%densdiis=.true.
+            if (found_keyword(keyWD,'PAIRLIST'))   self%pairlist=.true.
+            if (found_keyword(keyWD,'CFMM'))       self%cfmm=.true.
+            ! the far field needs the shell-pair list
+            if (self%cfmm) self%pairlist=.true.
+            if (found_keyword(keyWD,'CFMM_MEM')) then
+               call read(keyWD,'CFMM_MEM', self%cfmm_mem)
+               if (self%cfmm_mem < 0) then
+                  call PrtErr(OUTFILEHANDLE, "CFMM_MEM (MB) must not be negative.")
+                  call quick_exit(OUTFILEHANDLE,1)
+               endif
+            endif
+            if (found_keyword(keyWD,'CFMM_L')) then
+               call read(keyWD,'CFMM_L', self%cfmm_l)
+               if (self%cfmm_l < 0 .or. self%cfmm_l > 20) then
+                  call PrtErr(OUTFILEHANDLE, "CFMM_L must be between 0 and 20.")
+                  call quick_exit(OUTFILEHANDLE,1)
+               endif
+            endif
             if (found_keyword(keyWD,'FMM'))        self%FMM=.true.
             if (found_keyword(keyWD,'MP2'))        self%MP2=.true.
             if (found_keyword(keyWD,'HF'))         self%HF=.true.
@@ -760,7 +798,7 @@ module quick_method_module
             if(self%B3LYP .or. self%BLYP .or. self%BPW91 .or. self%MPW91PW91 .or. &
                 self%MPW91LYP .or. self%uselibxc) self%DFT=.true.
 
-            if(self%DFT .and. self%UNRST .and. self%uselibxc) self%xc_polarization=1 
+            if(self%DFT .and. self%UNRST .and. self%uselibxc) self%xc_polarization=1
 
             ! set dispersion correction options
             if (found_keyword(keyWD,'D2')) then
@@ -893,7 +931,7 @@ module quick_method_module
                 call read(keywd, 'DENSITYMAP', self%gridspacing)
                 self%calcdens = .true.
             endif
-            
+
             ! Density lapmap
             if (found_keyword(keywd,'DENSITYLAPMAP')) then
                 call read(keywd, 'DENSITYLAPMAP', self%lapgridspacing)
@@ -931,7 +969,7 @@ module quick_method_module
             if (found_keyword(keywd,'GRADCUTOFF')) then
                 call read(keywd, 'GRADCUTOFF', self%gradCutoff)
             endif
-        
+
             ! Max DIIS cycles
             if (found_keyword(keywd,'MAXDIIS')) then
                 call read(keywd, 'MAXDIIS', self%maxdiisscf)
@@ -947,7 +985,7 @@ module quick_method_module
                 call read(keywd,'MATRIXZERO', self%DMCutoff)
             endif
 
-            if (found_keyword(keywd,'XCCUTOFF')) then           
+            if (found_keyword(keywd,'XCCUTOFF')) then
                 call read(keywd,'XCCUTOFF', self%XCCutoff)
                 self%isDefaultXCCutoff = .false.
             endif
@@ -1083,7 +1121,7 @@ module quick_method_module
             self%MPW91LYP = .false.  ! MPW91LYP
             self%MPW91PW91 = .false. ! MPW91PW91
             self%SEDFT = .false.     ! Semi-Empirical DFT
-            self%edisp= .false.      ! Emperical Dispersion   
+            self%edisp= .false.      ! Emperical Dispersion
             self%DFTD2= .false.      ! DFT-D2 dispersion correction
             self%DFTD3= .false.      ! D3 correction with zero damping
             self%DFTD3BJ= .false.    ! D3 correction with BJ damping
@@ -1151,6 +1189,10 @@ module quick_method_module
             self%mfccrpt = .false.     ! reuse one SCF per repeated species (MFCC RPT)
             self%mfccchg = .false.     ! per-residue charge overrides (MFCCCHG)
             self%densdiis = .false.    ! Pulay mixing on the density for DnC (DENSDIIS)
+            self%pairlist = .false.    ! shell-pair list and pattern screening for DnC HF (PAIRLIST)
+            self%cfmm = .false.        ! CFMM far-field Coulomb for DnC HF (CFMM)
+            self%cfmm_l = -1           ! CFMM multipole order (CFMM_L=n), -1: default
+            self%cfmm_mem = -1         ! CFMM moment memory budget in MB (CFMM_MEM=n), -1: default
             self%MFCCCUT = 3.0d0       ! contact cutoff for MFCC connection terms
 
             self%iscf = 200
@@ -1338,13 +1380,13 @@ module quick_method_module
            character(len=300), intent(in) :: f_keywd
            type(quick_method_type), intent(inout) :: self
            integer, intent(inout) :: ierr
-           character(len=300) :: func1, func2 
+           character(len=300) :: func1, func2
            character(len=256) :: functional_name
            integer :: f_id, nof_f, istart, iend, imid
            double precision :: x_hyb_coeff
            type(xc_f90_pointer_t) :: xc_func
            type(xc_f90_pointer_t) :: xc_info
- 
+
            functional_name = ''
            func1 = ''
            func2 = ''
@@ -1382,7 +1424,7 @@ module quick_method_module
 
                 call upcase(functional_name, 256)
 
-                if((trim(functional_name) == trim(func1)) .or. (trim(functional_name) == trim(func2))) then 
+                if((trim(functional_name) == trim(func1)) .or. (trim(functional_name) == trim(func2))) then
                         nof_f=nof_f+1
                         if(self%xc_polarization > 0) then
                                 call xc_f90_func_init(xc_func, xc_info, f_id, XC_POLARIZED)
@@ -1409,13 +1451,13 @@ module quick_method_module
 #if defined(GPU) || defined(MPIV_GPU)
         ! subroutine to upload method and libxc info in to gpu
         subroutine upload_method(self, ierr)
-          
+
           implicit none
-          
+
           type(quick_method_type), intent(in) :: self
           integer, intent(inout) :: ierr
 
-          
+
 
           if (self%bGPU ) then
             if(self%HF)then
@@ -1427,7 +1469,7 @@ module quick_method_module
               call gpu_upload_method(2, self%UNRST, 0.0d0)
             elseif(self%B3LYP)then
               call gpu_upload_method(1, self%UNRST, 0.2d0)
-            endif            
+            endif
 
           endif
         end subroutine upload_method

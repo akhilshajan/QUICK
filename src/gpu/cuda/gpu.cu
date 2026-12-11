@@ -6,6 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string>
+// NOTE: keep C++ standard library includes above the QUICK headers below.
+// "gpu.h" (and "gpu_libxc.h") pull in libxc's util.h, which defines lowercase
+// min/max function-like macros; those clobber std::min/std::max inside
+// libstdc++ headers, and <vector> then fails to parse. mgpu.h needs
+// std::vector, hence <vector> is pulled in up here while the macros are not
+// yet defined. Same convention as gpu_get2e_grad_ffff.cu.
+#include <vector>
 #include <ctime>
 #include <time.h>
 
@@ -214,6 +221,8 @@ extern "C" void gpu_new_(
     PRINTDEBUGNS("BEGIN NEW GPU ALLOC AND INIT")
 
     gpu = new gpu_type;
+    gpu->gpu_sim.cfmm_on = 0;
+    gpu->gpu_sim.cfmm_near = NULL;
 
 #if defined(DEBUG) || defined(DEBUGTIME)
     gpu->debugFile = debugFile;
@@ -233,7 +242,7 @@ extern "C" void gpu_new_(
     gpu->mpi_comm = MPI_COMM_NULL;
 #endif
     gpu->mpi_comm_rank = -1;
-    gpu->mpi_comm_size = 0;    
+    gpu->mpi_comm_size = 0;
     gpu->timer = NULL;
     gpu->natom = 0;
     gpu->nextatom = 0;
@@ -910,6 +919,35 @@ extern "C" void gpu_upload_cutoff_(QUICKDouble* cutMatrix, QUICKDouble* integral
 //  upload cutoff matrix, only update at first
 //  interation
 //-----------------------------------------------
+//-----------------------------------------------
+//  DnC far field (QUICK_CFMM): atom-pair near mask,
+//  uploaded once; the kernels test it while cfmm_on
+//-----------------------------------------------
+static gpu_buffer_type<int>* cfmm_near_buffer = NULL;
+
+extern "C" void gpu_upload_cfmm_near_(int* mask, int* nwords)
+{
+    PRINTDEBUG("BEGIN TO UPLOAD CFMM NEAR MASK");
+    if (cfmm_near_buffer != NULL) {
+        delete cfmm_near_buffer;
+    }
+    cfmm_near_buffer = new gpu_buffer_type<int>(mask, *nwords);
+    cfmm_near_buffer->Upload();
+    cfmm_near_buffer->DeleteCPU();
+    gpu->gpu_sim.cfmm_near = (unsigned int*) cfmm_near_buffer->_devData;
+    PRINTDEBUG("COMPLETE UPLOADING CFMM NEAR MASK");
+}
+
+
+// on: 1 to switch the skip on, 0 off; returns 1 if it is on (a mask has
+// been uploaded to this GPU), else 0
+extern "C" void gpu_set_cfmm_(int* on)
+{
+    gpu->gpu_sim.cfmm_on = (*on != 0 && gpu->gpu_sim.cfmm_near != NULL) ? 1 : 0;
+    *on = gpu->gpu_sim.cfmm_on;
+}
+
+
 extern "C" void gpu_upload_cutoff_matrix_(QUICKDouble* YCutoff,QUICKDouble* cutPrim)
 {
 #if defined(MPIV_GPU)
@@ -3549,7 +3587,7 @@ extern "C" void gpu_addint_(QUICKDouble* o, int* intindex, char* intFileName)
 
 #if defined(USE_LEGACY_ATOMICS)
     gpu->gpu_calculated->oULL->Download();
-    
+
     for (int i = 0; i < gpu->nbasis; i++) {
         for (int j = i; j < gpu->nbasis; j++) {
             QUICKDouble val = ULLTODOUBLE(LOC2(gpu->gpu_calculated->oULL->_hostData, j, i, gpu->nbasis, gpu->nbasis))
@@ -3587,7 +3625,7 @@ extern "C" void gpu_addint_(QUICKDouble* o, int* intindex, char* intFileName)
     delete gpu->gpu_cutoff->dcConnect;
 #if defined(USE_LEGACY_ATOMICS)
     delete gpu->gpu_calculated->oULL;
-#endif    
+#endif
 
     PRINTDEBUG("COMPLETE RUNNING ADDINT");
 }
