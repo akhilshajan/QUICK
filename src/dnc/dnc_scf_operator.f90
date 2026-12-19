@@ -53,6 +53,9 @@
      logical :: compactDenseCycleValid
      integer(kind=8) :: cfmm_nq0 = 0
      integer :: envStatCFMM
+     ! far field already added this cycle (QUICK_CFMM_OVERLAP), and its time
+     logical :: cfmm_far_done = .false.
+     double precision :: cfmm_tfar = 0.0d0
      integer II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2, I, J
      common /hrrstore/II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
      double precision tst, te, tred
@@ -94,27 +97,44 @@
      ! dnc_cfmm_begin runs, deep inside the iteration, well after this
      ! gate is needed at the top of the cycle.
      !
-     ! Explicit DCLOCAL+DCLOCALFOCK opt-in (fixed 2026-12-17): every other
-     ! condition below (DivCon+densdiis+single-point+GPUUseCompactO+no
-     ! CFMM/DFT/MPI) is also true for an ordinary, already-production
-     ! DnC+DENSDIIS GPU job that never asked for this rewrite -- without
-     ! this line, THAT job would silently take the compact carry-forward
-     ! path too, validated so far only on the two Trp-cage jobs in
-     ! §18.8. Requiring both keywords here matches how Phase 1 (X) is
-     ! gated behind dcLocal (quick_method_module.f90) and keeps every
-     ! other qualifying job on the original, long-validated dense
+     ! Explicit DCLOCAL opt-in: every other condition below
+     ! (DivCon+densdiis+single-point+GPUUseCompactO+no CFMM/DFT/MPI) is
+     ! also true for an ordinary, already-production DnC+DENSDIIS GPU job
+     ! that never asked for this rewrite -- without this line, THAT job
+     ! would silently take the compact carry-forward path too. Gated
+     ! behind quick_method%dcLocal alone (2026-12-18: DCLOCALFOCK dropped
+     ! from this condition to match every other gate added this session,
+     ! which already consolidated to DCLOCAL alone -- this was the one
+     ! remaining holdout. dcLocalFock itself remains a separate,
+     ! independent diagnostic toggle below, unaffected by this), keeping
+     ! every other qualifying job on the original, long-validated dense
      ! GatherCompactO fold (the "else" branch below), unchanged.
      call get_environment_variable('QUICK_CFMM', status=envStatCFMM)
+     ! CFMM extension (2026-12-19, ideas/quick_dnc_100k_audit §16): no
+     ! longer excluded outright -- cfmm_jfar's far-field now folds into
+     ! GPUCompactOSaveBuf via GPUCFMMFarCompactBuf (dnc_cfmm_far below)
+     ! instead of requiring a persistent dense %o. Still excludes the
+     ! QUICK_CFMM_OVERLAP=1 opt-in mode specifically (dnc_cfmm_overlap(),
+     ! defined below in this same subroutine) -- that mode calls
+     ! dnc_cfmm_far() earlier in the cycle, before this cycle's near-field
+     ! SET/ADD into GPUCompactOSaveBuf has run, which the fold-in above
+     ! assumes already done. (envStatCFMM is still read here for anyone
+     ! re-adding a CFMM-conditioned clause later; unused on its own now.)
      GPUUseCompactODirect = quick_method%DivCon .and. quick_method%densdiis .and. &
-         quick_method%dcLocal .and. quick_method%dcLocalFock .and. &
+         quick_method%dcLocal .and. &
          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
          .not.quick_method%grad .and. .not.quick_method%opt .and. &
          .not.quick_method%freq .and. GPUUseCompactO .and. &
-         .not.quick_method%cfmm .and. .not.quick_method%dft .and. &
-         .not.(envStatCFMM == 0 .or. envStatCFMM == -1)
-#if defined(MPIV)
-     GPUUseCompactODirect = GPUUseCompactODirect .and. .not.bMPI
-#endif
+         .not.quick_method%dft .and. .not. dnc_cfmm_overlap()
+     ! MPI extension (2026-12-19, ideas/quick_dnc_100k_audit): the
+     ! .not.bMPI exclusion this line used to add is gone now that
+     ! GPUCompactOSaveBuf's SET/ADD below is MPI_ALLREDUCE'd across
+     ! ranks (with the same master-only accumulate guard the oSave
+     ! restore above uses) -- every other consumer of this flag
+     ! (OdcsubFromCompact, AddTwoElecEnergyFromCompact, both
+     ! inidivcon.f90) already loops over every fragment globally and
+     ! reads only already-rank-identical data, so they needed no
+     ! changes of their own.
 
   !-----------------------------------------------------------------
   !  Step 1. evaluate 1e integrals
@@ -146,27 +166,25 @@
         else
 #endif
         if (GPUUseCompactODirect) then
-           ! Stage-1 cutover (ideas/quick_dnc_100k_audit §18.7/§18.8):
-           ! never let %o carry a prior cycle's 2e term at all -- Hcore
-           ! is constant across the whole SCF (fixed geometry), so just
-           ! reseed it directly every cycle instead of restoring a dense
-           ! oSave snapshot that, under this cutover, never actually
-           ! holds a complete two-electron Fock (GatherCompactO's fold
-           ! is skipped below; see GPUCompactOSaveBuf's own comment).
-           ! This satisfies get1e's own precondition for its
-           ! .not.deltaO branch (%o already correct on entry), so
-           ! get1e's deltaO=true branch -- which intentionally leaves %o
-           ! untouched -- is a no-op here, not a bug.
-           if (quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
-               .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
-               .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-               .not.quick_method%sadmo .and. &
-               .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
-               .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata) then
-              call BuildLocalOneElecDense(quick_qm_struct%o)
-           else
-              quick_qm_struct%o(:,:) = quick_qm_struct%oneElecO(:,:)
-           endif
+           ! Phase 5 (ideas/quick_dnc_100k_audit §18.20, 2026-12-18): this
+           ! branch used to reseed dense %o every cycle (either via
+           ! BuildLocalOneElecDense or the %oneElecO copy below) to satisfy
+           ! get1e's own internal precondition for its now-dormant
+           ! .not.deltaO branch. Traced every consumer of dense %o under
+           ! this gate and found none: Odivided -- the only thing that
+           ! would ever read %o to build Odcsub (the array actually
+           ! diagonalized, dnc_scf.f90) -- is itself bypassed in favor of
+           ! OdcsubFromCompact (dnc_scf.f90:646-650), which builds its OWN
+           ! local Hcore temp via the same BuildLocalOneElecDense call and
+           ! combines it with the compact 2e carry-forward
+           ! (GPUCompactOSaveBuf) directly, never touching %o. get1e's own
+           ! deltaO=true branch already leaves %o alone (dormant by
+           ! design), and get1e's .not.deltaO branch unconditionally
+           ! overwrites whatever %o held before get1e even looks at it.
+           ! So this reseed was pure dead work -- a full O(nbasis^2) dense
+           ! rebuild every cycle that nothing downstream ever read. Left
+           ! as a no-op; %o keeps whatever stale/zeroed value it has under
+           ! this gate, since nothing consumes it.
         else if(quick_method%dft) then
           quick_qm_struct%o = quick_qm_struct%oSave-quick_qm_struct%oxc
         else
@@ -320,6 +338,13 @@
            ! near mask) and the far-field J is added on the CPU afterwards
            call dnc_cfmm_begin()
            call dnc_cfmm_gpu_mask(.true.)
+           ! QUICK_CFMM_OVERLAP=1: start the GPU kernels, add the CPU far
+           ! field into o while they run, then wait for the GPU result
+           ! (gpu_get_cshell_eri adds it into o and does not launch again)
+           if (dnc_cfmm_overlap()) then
+              call gpu_launch_cshell_eri()
+              call dnc_cfmm_far()
+           endif
            call gpu_get_cshell_eri(deltaO, quick_qm_struct%o)
 
            ! O-compaction (9.14): when active, gpu_get_cshell_eri just
@@ -346,12 +371,50 @@
                  ! precision agreement with the real dense %o through
                  ! the whole deltaO transition, both RESIDUEBASIS and
                  ! ATOMBASIS, without CFMM).
+                 !
+                 ! MPI extension (2026-12-19, ideas/quick_dnc_100k_audit):
+                 ! GPUCompactOBuf is this rank's own PARTIAL two-electron
+                 ! contribution under MPI (2e-integral shell-pair work is
+                 ! MPI-distributed), same as on the GatherCompactO/dense
+                 ! %o path below -- but unlike that path, nothing
+                 ! downstream of this branch ever reduces it across ranks
+                 ! (it never touches dense %o, which is what gets its own
+                 ! MPI_ALLREDUCE further down this subroutine). On a
+                 ! deltaO (ADD) cycle, every rank's existing
+                 ! GPUCompactOSaveBuf already holds the correct GLOBAL
+                 ! running total from the prior reduction -- adding each
+                 ! rank's own partial delta on top of that, then reducing
+                 ! again, would sum nranks copies of the old total (the
+                 ! same bug class the oSave restore above this was fixed
+                 ! for). So non-master ranks add their own delta onto a
+                 ! zeroed copy instead of their real running total; the
+                 ! ALLREDUCE afterwards then gives master's (real_total +
+                 ! its own delta) summed with every other rank's (0 + its
+                 ! own delta) = real_total + the full cycle's delta,
+                 ! identically on every rank. The SET (non-deltaO) case
+                 ! has no running total to protect -- every rank just
+                 ! contributes its own partial GPUCompactOBuf, and the
+                 ! same ALLREDUCE sums them into the fresh global total.
                  if (deltaO) then
+#ifdef MPIV
+                    if (bMPI .and. .not.master) then
+                       GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOBuf(1:GPUFragOffset(np))
+                    else
+#endif
                     GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOSaveBuf(1:GPUFragOffset(np)) + &
                         GPUCompactOBuf(1:GPUFragOffset(np))
+#ifdef MPIV
+                    endif
+#endif
                  else
                     GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOBuf(1:GPUFragOffset(np))
                  endif
+#ifdef MPIV
+                 if (bMPI) then
+                    call MPI_ALLREDUCE(MPI_IN_PLACE, GPUCompactOSaveBuf(1:GPUFragOffset(np)), GPUFragOffset(np), &
+                       mpi_double_precision, MPI_SUM, quick_comm, quick_mpi_error)
+                 endif
+#endif
               else
                  call GatherCompactO(GPUCompactOBuf, GPUFragOffset)
 
@@ -402,7 +465,8 @@
      if(bMPI) then
         if (quick_spl%npair > 0) then
            ! pair-list build, bra pairs dealt round-robin over the ranks;
-           ! the far field (QUICK_CFMM) is added by the master only
+           ! the far field (QUICK_CFMM): each rank adds that of its own atoms
+           ! (dnc_cfmm_end), summed with the Fock matrix afterwards
            call dnc_cfmm_begin()
            call getCshellEriDCPairs(quick_comm_rank+1, quick_comm_size)
            call dnc_cfmm_end()
@@ -473,9 +537,20 @@
   ! complete two-electron operator; using it directly here was the root
   ! cause behind both of this session's earlier failed attempts, which
   ! reproduced the identical wrong energy until this was fixed).
-  if (quick_method%printEnergy .and. GPUUseCompactODirect) then
-     call AddTwoElecEnergyFromCompact(GPUCompactOSaveBuf, GPUFragOffset)
-  endif
+  !
+  ! MPI extension (2026-12-19): moved from here to right after the MPI
+  ! reduction block below (dnc_scf_operator.f90, after the %Eel
+  ! ALLREDUCE). AddTwoElecEnergyFromCompact adds e2eCompact, which --
+  ! unlike E1e above -- is already the complete, identical value on
+  ! every rank (GPUCompactOSaveBuf is globally-reduced by this point,
+  ! and the canonical-owner sum itself loops over every fragment
+  ! globally, redundantly, on every rank). Calling it here, before the
+  ! %Eel ALLREDUCE(SUM) further down, meant that already-complete value
+  ! got summed again across ranks -- multiplying it by nranks (invisible
+  ! at -np 1, a 4x inflation at -np 4, reproducing the +139190 Ha
+  ! "implausible orbital energies" blowup, job 7540629). Calling it
+  ! after that reduce instead adds it exactly once, on every rank, on
+  ! top of the now-correctly-reduced E1e.
 
 !write(*,*) "2e Energy added", quick_qm_struct%Eel
 
@@ -587,12 +662,26 @@
 
 #endif
 
+     ! See this call's own header comment (above, where it used to sit,
+     ! right after getCshellEriEnergy) for why it now runs here instead --
+     ! after the %Eel ALLREDUCE above, not before it.
+     if (quick_method%printEnergy .and. GPUUseCompactODirect) then
+        call AddTwoElecEnergyFromCompact(GPUCompactOSaveBuf, GPUFragOffset)
+     endif
+
      ! Save the fully-combined operator for the deltaO acceleration path's
      ! restore at the top of the next cycle. On an MPI build this is now
      ! the broadcast value above (correct on every rank); on a non-MPI
      ! build quick_qm_struct%o is already the complete Fock matrix, so this
      ! is unchanged from before.
-     quick_qm_struct%oSave(:,:) = quick_qm_struct%o(:,:)
+     !
+     ! Phase 5 (ideas/quick_dnc_100k_audit §18.20, 2026-12-18): under
+     ! GPUUseCompactODirect, %oSave is never read back -- the restore this
+     ! comment describes only happens in the %dft/else branches above
+     ! (lines ~170-174), both skipped once GPUUseCompactODirect is true.
+     ! Skip the write under that gate; same dead-work removal as %o's own
+     ! reseed just above.
+     if (.not. GPUUseCompactODirect) quick_qm_struct%oSave(:,:) = quick_qm_struct%o(:,:)
 
   return
 
@@ -685,7 +774,7 @@
 
 
   subroutine dnc_cfmm_begin()
-     use quick_cfmm_module, only: cfmm_setup, cfmm_report_setup, cfmm_filter, cfmm_nquart, cfmm_ready
+     use quick_cfmm_module, only: cfmm_setup, cfmm_report_setup, cfmm_filter, cfmm_nquart, cfmm_ready, cfmm_stats_reset
      integer :: stat, ierr
      logical, save :: reported = .false., noted_off = .false.
 
@@ -707,31 +796,58 @@
      ierr = 0
      call cfmm_setup(ierr)
      if (ierr /= 0) then
-        call PrtErr(iOutFile, 'CFMM: setup failed (the order CFMM_L / QUICK_CFMM_L must be 0..20)')
+        call PrtErr(iOutFile, 'CFMM: setup failed (the order CFMM_L / QUICK_CFMM_L must be 0..20; or no spherical basis, CFMM_SPH)')
         call quick_exit(iOutFile, 1)
      endif
      if (.not. reported) then
         if (master) call cfmm_report_setup(iOutFile)
+        if (master) call dump_subsystems()
         reported = .true.
      endif
      cfmm_nq0 = cfmm_nquart
      cfmm_filter = .true.
+     call cfmm_stats_reset()
   end subroutine dnc_cfmm_begin
+
+  ! diagnostic, with QUICK_CFMM_DUMP=1 (next to the CFMM dump files):
+  ! cfmm_dnc.dat, one line per subsystem: k, number of atoms, then the
+  ! atoms, core atoms given as negative numbers
+  subroutine dump_subsystems()
+     use quick_divcon_module, only: np, dcsub, dcsubn, dccore, dccoren
+     integer :: st, k, i, a, u
+     character(len=16) :: s
+     call get_environment_variable('QUICK_CFMM_DUMP', s, status=st)
+     if (st /= 0 .or. len_trim(s) == 0 .or. trim(s) == '0') return
+     open(newunit=u, file='cfmm_dnc.dat', status='replace')
+     do k = 1, np
+        write(u,'(i8,i8)', advance='no') k, dcsubn(k)
+        do i = 1, dcsubn(k)
+           a = dcsub(k,i)
+           if (any(dccore(k,1:dccoren(k)) == a)) a = -a
+           write(u,'(i8)', advance='no') a
+        enddo
+        write(u,*)
+     enddo
+     close(u)
+  end subroutine dump_subsystems
 
 
   subroutine dnc_cfmm_end()
      use quick_cfmm_module, only: cfmm_jfar, cfmm_filter, cfmm_nquart, cfmm_lmax, cfmm_pout, &
-          cfmm_nint_node, cfmm_nint_atom
-     double precision :: t0, t1, pmax
+          cfmm_nint_node, cfmm_nint_atom, cfmm_ladapt, cfmm_nterm, cfmm_cost_full, cfmm_cost_used, cfmm_stats_print, &
+          cfmm_stats, cfmm_st_n, cfmm_st_kb, cfmm_st_kmax
+     use iso_fortran_env, only: int64
+     double precision :: t0, t1
+     integer, save :: ncall = 0
+     integer :: stat, pcheck
+     character(len=16) :: sval
 
      integer(kind=8) :: nq, nqsum
-     character(len=24) :: cnq
+     character(len=24) :: cnq, cpout
 #ifdef MPIV
      integer :: ierr
-#endif
-#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
-     logical :: doStage2Check
-     double precision, allocatable :: oBeforeFar(:,:)
+     integer(int64) :: stn(6)
+     double precision :: stkb(2), stkm(2)
 #endif
 
      if (.not. cfmm_prod) return
@@ -741,50 +857,131 @@
 #if defined MPIV && !defined CUDA_MPIV && !defined HIP_MPIV
      ! each rank computed its share of the exact quartets
      if (bMPI) call MPI_REDUCE(nq, nqsum, 1, MPI_INTEGER8, MPI_SUM, 0, quick_comm, ierr)
+     ! QUICK_CFMM_STATS: totals over the ranks (counters are reset each cycle)
+     if (bMPI .and. cfmm_stats) then
+        call MPI_REDUCE(cfmm_st_n, stn, 6, MPI_INTEGER8, MPI_SUM, 0, quick_comm, ierr)
+        call MPI_REDUCE(cfmm_st_kb, stkb, 2, MPI_DOUBLE_PRECISION, MPI_SUM, 0, quick_comm, ierr)
+        call MPI_REDUCE(cfmm_st_kmax, stkm, 2, MPI_DOUBLE_PRECISION, MPI_MAX, 0, quick_comm, ierr)
+        if (master) then
+           cfmm_st_n = stn
+           cfmm_st_kb = stkb
+           cfmm_st_kmax = stkm
+        endif
+     endif
 #endif
-     ! The rank results are summed into the master's Fock matrix, so the
-     ! far field (from the full density, held by every rank) is added once.
+     ! Every rank adds the far field of its own atoms' pairs to its part of
+     ! the Fock matrix; the parts are summed with the Fock matrix afterwards.
+     call dnc_cfmm_far()
+     t0 = 0.0d0
+     t1 = cfmm_tfar
+     cfmm_far_done = .false.
      if (.not. master) return
+     ! DCLOCALFOCK diagnostic, Track B.1 Stage 2 (see ideas/quick_dnc_
+     ! 100k_audit): previously snapshotted O just before the direct
+     ! cfmm_jfar call that used to live right here and isolated its
+     ! contribution via CheckLocalFockStage2. Dropped during the upstream
+     ! merge (2026-12-18) -- upstream moved the actual cfmm_jfar call into
+     ! the new dnc_cfmm_far() (called earlier, on every rank, before the
+     ! master-only return above), so there is no longer a before/after
+     ! snapshot point in this subroutine to hang the diagnostic on. It was
+     ! read-only and never wired to a real behavior change; revisit by
+     ! porting it into dnc_cfmm_far() itself if it's needed again.
 
-#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
-     ! DCLOCALFOCK diagnostic, Track B.1 Stage 2 (see
-     ! ideas/quick_dnc_100k_audit): snapshot O just before the far-field
-     ! add so CheckLocalFockStage2 can isolate cfmm_jfar's own
-     ! contribution below. Same gate as Stage 1's call in scf_operatordc
-     ! above, repeated here since this subroutine has no caller-side flag
-     ! of its own to lean on.
-     doStage2Check = quick_method%dcLocalFock .and. .not. deltaO .and. &
-          quick_method%DivCon .and. quick_method%densdiis .and. &
-          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
-          .not.quick_method%grad .and. .not.quick_method%opt .and. &
-          .not.quick_method%freq .and. GPUUseCompactO
-     if (doStage2Check) then
-        allocate(oBeforeFar(nbasis,nbasis))
-        oBeforeFar = quick_qm_struct%o
+     ! |P| outside the density pattern (exactly 0 by construction): a dense
+     ! nbasis^2 scan, so done in the first cycle only, or every cycle with
+     ! QUICK_CFMM_PCHECK=1 (a nonzero value)
+     ncall = ncall + 1
+     pcheck = 0
+     call get_environment_variable('QUICK_CFMM_PCHECK', sval, status=stat)
+     if (stat == 0) read(sval, *, iostat=stat) pcheck
+     if (ncall == 1 .or. pcheck /= 0) then
+        write(cpout,'(es10.3)') cfmm_pout(quick_qm_struct%dense)
+     else
+        cpout = '(not checked)'
      endif
-#endif
-
-     call cpu_time(t0)
-     ! added straight into the Fock matrix (no nbasis x nbasis temporary)
-     call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, quick_qm_struct%o, add=.true.)
-     call cpu_time(t1)
-
-#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
-     if (doStage2Check) then
-        call CheckLocalFockStage2(GPUCompactOBuf, GPUFragOffset, oBeforeFar)
-        deallocate(oBeforeFar)
-     endif
-#endif
-
-     pmax = cfmm_pout(quick_qm_struct%dense)
      write(cnq,'(i0)') nqsum
 #if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
      if (quick_method%bGPU) cnq = 'on the GPU'
 #endif
      write(iOutFile,'(" CFMM: exact quartets ",a,", far-field J cpu s ",f8.3, &
-          &" (",i0," box and ",i0," atom interactions), max |P| outside the density pattern = ",es10.3)') &
-          trim(cnq), t1 - t0, cfmm_nint_node, cfmm_nint_atom, pmax
+          &" (this rank: ",i0," box and ",i0," atom interactions), max |P| outside the density pattern = ",a)') &
+          trim(cnq), t1 - t0, cfmm_nint_node, cfmm_nint_atom, trim(adjustl(cpout))
+     call cfmm_stats_print(iOutFile)
+     if (cfmm_ladapt .and. ncall == 1) write(iOutFile,'(" CFMM: order per term (QUICK_CFMM_LADAPT): ",i0, &
+          &" terms on this rank at ",f5.1," % of the full-order cost")') cfmm_nterm, &
+          100.0d0*dble(cfmm_cost_used)/dble(max(cfmm_cost_full,1_8))
   end subroutine dnc_cfmm_end
+
+
+  !-----------------------------------------------------------------
+  ! The far-field J of this cycle, added straight into the Fock matrix
+  ! (no nbasis x nbasis temporary); once per cycle. Called by
+  ! dnc_cfmm_end, or earlier, while the GPU kernels run (QUICK_CFMM_OVERLAP).
+  !
+  ! CFMM Option A extension (2026-12-19, ideas/quick_dnc_100k_audit §16):
+  ! under GPUUseCompactODirect, %o is never a real persistent operator
+  ! (Hcore-only, dead work -- see Phase 5's own comments above), so
+  ! cfmm_jfar cannot write into it the way it does for the dense path.
+  ! Give it a throwaway, zeroed dense scratch instead (discarded right
+  ! after use -- exactly the "transient scratch" design from the audit
+  ! doc's §16 Track B.1/B.2 redesign), slice its local-fragment-block
+  ! pairs into the same flat compact layout GPUCompactOSaveBuf already
+  ! uses (ScatterFarFieldToCompact, inidivcon.f90, loops every fragment
+  ! globally, same as GatherCompactO), reduce that slice across ranks on
+  ! its own (each rank only computed its own atoms' far-field pairs,
+  ! same as the dense path -- dnc_cfmm_end's own comment), then fold the
+  ! now-fully-reduced result onto GPUCompactOSaveBuf. Excluded under
+  ! QUICK_CFMM_OVERLAP=1 (GPUUseCompactODirect's own gate,
+  ! quick_divcon_module.f90) -- that mode calls this subroutine before
+  ! this cycle's near-field SET/ADD has happened yet, which this timing
+  ! assumes already done.
+  !-----------------------------------------------------------------
+  subroutine dnc_cfmm_far()
+     use quick_cfmm_module, only: cfmm_jfar, cfmm_lmax, cfmm_nterm, cfmm_cost_full, cfmm_cost_used
+     use quick_divcon_module, only: GPUCFMMFarCompactBuf
+     double precision :: t0, t1
+     double precision, allocatable :: oFarScratch(:,:)
+     if (.not. cfmm_prod .or. cfmm_far_done) return
+     cfmm_nterm = 0
+     cfmm_cost_full = 0
+     cfmm_cost_used = 0
+     call cpu_time(t0)
+     if (GPUUseCompactODirect) then
+        allocate(oFarScratch(nbasis,nbasis))
+        oFarScratch = 0.0d0
+        call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, oFarScratch, add=.true.)
+        call ScatterFarFieldToCompact(oFarScratch, GPUCFMMFarCompactBuf, GPUFragOffset)
+        deallocate(oFarScratch)
+#ifdef MPIV
+        if (bMPI) then
+           call MPI_ALLREDUCE(MPI_IN_PLACE, GPUCFMMFarCompactBuf(1:GPUFragOffset(np)), GPUFragOffset(np), &
+              mpi_double_precision, MPI_SUM, quick_comm, quick_mpi_error)
+        endif
+#endif
+        GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOSaveBuf(1:GPUFragOffset(np)) + &
+           GPUCFMMFarCompactBuf(1:GPUFragOffset(np))
+     else
+        call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, quick_qm_struct%o, add=.true.)
+     endif
+     call cpu_time(t1)
+     cfmm_tfar = t1 - t0
+     cfmm_far_done = .true.
+  end subroutine dnc_cfmm_far
+
+
+  ! QUICK_CFMM_OVERLAP=1 (default 0): far field on the CPU while the GPU
+  ! computes the near field. Closed shell, CFMM on.
+  logical function dnc_cfmm_overlap() result(yes)
+     integer :: stat, v
+     character(len=16) :: sval
+     yes = .false.
+     if (.not. cfmm_prod) return
+     call get_environment_variable('QUICK_CFMM_OVERLAP', sval, status=stat)
+     if (stat /= 0) return
+     v = 0
+     read(sval, *, iostat=stat) v
+     yes = (stat == 0 .and. v /= 0)
+  end function dnc_cfmm_overlap
 
 
   !-----------------------------------------------------------------
@@ -834,7 +1031,7 @@
   !-----------------------------------------------------------------
   subroutine dnc_cfmm_check()
      use quick_cfmm_module, only: cfmm_setup, cfmm_report_setup, cfmm_jfar, cfmm_filter, &
-          cfmm_nquart, cfmm_lmax
+          cfmm_nquart, cfmm_lmax, cfmm_sph, cfmm_hred
      use quick_basis_module, only: quick_basis
      use iso_fortran_env, only: int64
      integer :: stat, ierr, lt, i, j
@@ -858,7 +1055,7 @@
      ierr = 0
      call cfmm_setup(ierr)
      if (ierr /= 0) then
-        write(iOutFile,'(" CFMM CHECK: setup failed (QUICK_CFMM_L must be 0..20)")')
+        write(iOutFile,'(" CFMM CHECK: setup failed (QUICK_CFMM_L must be 0..20; or no spherical basis, CFMM_SPH)")')
         return
      endif
      if (.not. reported) then
@@ -928,6 +1125,38 @@
              &" Ha (",es10.3," kcal/mol)   cpu s ",f8.3)') &
              lt, dmax, dout, de, de*627.5095d0, t4-t3
      enddo
+     ! spherical stored moments: the same far field from the Cartesian moments
+     if (cfmm_sph) then
+        block
+           double precision, allocatable :: jc(:,:), js(:,:)
+           allocate(jc(nbasis,nbasis), js(nbasis,nbasis))
+           call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, jc, cart=.true.)
+           call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, js)
+           write(iOutFile,'(" CFMM CHECK:   spherical vs Cartesian far field, L = ",i0,": max difference ",es10.3, &
+                &" (max |J far| ",es10.3,")")') cfmm_lmax, maxval(abs(js - jc)), maxval(abs(jc))
+           deallocate(jc, js)
+        end block
+     endif
+     ! harmonic-reduced interactions: the same far field with the full ones
+     if (cfmm_hred) then
+        block
+           double precision, allocatable :: jc(:,:), js(:,:)
+           double precision :: tc0, tc1, ts0, ts1
+           allocate(jc(nbasis,nbasis), js(nbasis,nbasis))
+           cfmm_hred = .false.
+           call cpu_time(tc0)
+           call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, jc)
+           call cpu_time(tc1)
+           cfmm_hred = .true.
+           call cpu_time(ts0)
+           call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, js)
+           call cpu_time(ts1)
+           write(iOutFile,'(" CFMM CHECK:   harmonic-reduced vs full interactions, L = ",i0,": max difference ",es10.3, &
+                &" (max |J far| ",es10.3,"); cpu s full ",f8.3,", reduced ",f8.3)') cfmm_lmax, maxval(abs(js - jc)), &
+                maxval(abs(jc)), tc1 - tc0, ts1 - ts0
+           deallocate(jc, js)
+        end block
+     endif
      ! where the largest difference sits (last order)
      block
         integer :: loc(2)

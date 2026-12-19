@@ -212,10 +212,15 @@ subroutine getEnergy(isGuess, ierr)
       ! quick_calculated_module.f90, and fullx's matching gate,
       ! quick_overlap_module.f90) -- broadcasting into it would touch
       ! unallocated memory on every rank. Mirror that same gate here.
+      ! CFMM extension (2026-12-19): .not.quick_method%cfmm removed to
+      ! match every other copy of this gate -- left in place here, CFMM+
+      ! DCLOCAL would broadcast into %s even though it is now unallocated
+      ! in that combination too, segfaulting every rank on job start
+      ! (job 7541443, trpcage_resbasis_*_cfmm_dclocal).
       if (.not.(quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
           .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
           .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-          .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+          .not.quick_method%sadmo .and. &
           .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
           .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata)) then
          call MPI_BCAST(quick_qm_struct%s,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
@@ -230,6 +235,24 @@ subroutine getEnergy(isGuess, ierr)
          call MPI_BCAST(quick_qm_struct%x,nbasis*NBSuse,mpi_double_precision,0,quick_comm,quick_mpi_error)
       endif
       call MPI_BCAST(quick_qm_struct%Ecore,1,mpi_double_precision,0,quick_comm,quick_mpi_error)
+
+      ! The density, which the master-only block above can have rewritten.
+      !
+      ! Two things in it replace %dense outright: mfcc_purify_density under
+      ! MFCCPURE, and the Lowdin idempotency projection under SADMO. Neither
+      ! was ever distributed, so every rank but master carried on with the
+      ! unprojected guess -- and PDCDivided below runs on ALL ranks and slices
+      ! each rank's OWN %dense into its PDCSub, so the subsystem densities the
+      ! ranks start from disagreed with master's.
+      !
+      ! Broadcast unconditionally rather than only for those two keywords: this
+      ! is the point at which the initial density is supposed to be settled and
+      ! agreed on, and nbasis^2 doubles once per job is not worth gating. It is
+      ! also a no-op whenever master did not touch %dense, since every rank then
+      ! already holds the same values.
+      call MPI_BCAST(quick_qm_struct%dense,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
+      if (quick_method%UNRST) &
+         call MPI_BCAST(quick_qm_struct%denseb,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
    endif
    !-------------- END MPI / ALL NODES ------------------------------
 #endif
