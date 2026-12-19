@@ -3334,7 +3334,7 @@ end subroutine AddTwoElecEnergyFromCompact
 ! (dnc_scf.f90, in place of the ordinary call Odivided).
 !-----------------------------------------------------------------
 subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
-  use quick_divcon_module, only: np, dcsubn, dcsub, ODCSub, nBasisDC
+  use quick_divcon_module, only: np, dcsubn, dcsub, ODCSub, nBasisDC, OneDCSub
   use quick_basis_module, only: quick_basis, nbasis
   use quick_calculated_module, only: quick_qm_struct
   use quick_method_module, only: quick_method
@@ -3344,7 +3344,6 @@ subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
   integer, intent(in) :: fragOffsetArr(0:np)
 
   integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp, li, lj, nb, base, ifrag
-  double precision, allocatable :: tempOneE(:,:)
   logical :: dcLocalSkipOne
 
   ! quick_qm_struct%oneElecO is not allocated once DCLOCAL phase 3 is
@@ -3357,10 +3356,22 @@ subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
 
-  if (dcLocalSkipOne) then
-     allocate(tempOneE(nbasis,nbasis))
-     call BuildLocalOneElecDense(tempOneE)
-  endif
+  ! DCLOCAL (ideas/quick_dnc_100k_audit): OneDCSub(li,lj,ifrag) already
+  ! holds exactly this fragment's own Hcore block -- Onedivided copied it
+  ! straight out of the one-time dense %o build, unconditionally, for
+  ! every (itemp,jtemp) pair in this fragment's own buffer, no DCLogic
+  ! gating. That is exactly the range this loop visits below, so it is
+  ! already gap-free: BuildLocalOneElecDense's gap-pair restore exists for
+  ! pairs outside every fragment's own buffer, which this loop never
+  ! touches. Previously this read a dense (nbasis,nbasis) scratch rebuilt
+  ! from OneDCSub via a weighted multi-fragment reconstruction
+  ! (BuildLocalOneElecDense, itself only ever meant as a one-off §18.4
+  ! verification diagnostic) every single cycle -- an O(nbasis^2)
+  ! allocate+rebuild of something that cannot change after cycle 1, and
+  ! less precise than this direct read (the weighted sum is only
+  ! bit-identical to a plain copy up to ~1e-12 relative, same reason the
+  ! per-cycle %o reseed was dropped in favor of a plain copy elsewhere in
+  ! this effort).
 
   do i=1,np
      ifrag=i
@@ -3377,7 +3388,7 @@ subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
               do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
                  lj = kstart2 + jtemp - quick_basis%first_basis_function(j2) + 1
                  if (dcLocalSkipOne) then
-                    Odcsub(li,lj,ifrag) = compactOSave(base+(lj-1)*nb+li) + tempOneE(itemp,jtemp)
+                    Odcsub(li,lj,ifrag) = compactOSave(base+(lj-1)*nb+li) + OneDCSub(li,lj,ifrag)
                  else
                     Odcsub(li,lj,ifrag) = compactOSave(base+(lj-1)*nb+li) + quick_qm_struct%oneElecO(itemp,jtemp)
                  endif
@@ -3388,7 +3399,6 @@ subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
         kstart1=kstart1+quick_basis%last_basis_function(j)-quick_basis%first_basis_function(j)+1
      enddo
   enddo
-  if (dcLocalSkipOne) deallocate(tempOneE)
 
 end subroutine OdcsubFromCompact
 

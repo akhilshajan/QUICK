@@ -195,7 +195,7 @@ subroutine get1e(deltaO)
    ! DCLOCAL phase 3 (oneElecO) (ideas/quick_dnc_100k_audit): quick_divcon_module
    ! has no use statements of its own, so this introduces no cycle.
    use quick_divcon_module, only: np, dcsubn, dcsub, OneDCSub, DCLogic, invOneEOverlap, &
-       mpi_dc_fragn, mpi_dc_frag
+       mpi_dc_fragn, mpi_dc_frag, GPUUseCompactODirect
 #if defined(GPU) || defined(MPIV_GPU)
    ! For the compact per-fragment operator gather below.
    use quick_divcon_module, only: GPUUseCompactO, GPUCompactOBuf, GPUFragOffset
@@ -495,33 +495,46 @@ subroutine get1e(deltaO)
                ! to change -- and this loop only overwrites the pairs it
                ! actually covers, so leaving the rest untouched preserves
                ! their only correct value instead of discarding it.
-               do itt=1,np
-                  ifrag=itt
-                  Kstart1=0
-                  do jtt=1,dcsubn(itt)
-                     Iblockatom=dcsub(itt,jtt)
-                     do itemp=quick_basis%first_basis_function(Iblockatom),quick_basis%last_basis_function(Iblockatom)
-                        Kstart2=0
-                        do jtt2=1,dcsubn(itt)
-                           Jblockatom=dcsub(itt,jtt2)
-                           if(DCLogic(jtt,jtt2,ifrag).eq.0)then
-                              do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
-                                 quick_qm_struct%o(itemp,jtemp) = &
-                                       OneDCSub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
-                                       Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1,ifrag)
-                              enddo
-                           endif
-                           Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
+               !
+               ! DCLOCAL (ideas/quick_dnc_100k_audit, 2026-12-18): skipped
+               ! entirely under GPUUseCompactODirect -- this scatter exists
+               ! only to feed Odivided's direct read of dense %o
+               ! (dnc_scf.f90's "else" branch, used when GPUUseCompactO is
+               ! false or any of the other GPUUseCompactODirect conditions
+               ! fail -- DFT, CFMM, MPI, etc., all still routed through
+               ! Odivided and genuinely need this). Once
+               ! GPUUseCompactODirect is true, OdcsubFromCompact is called
+               ! instead and reads OneDCSub(li,lj,ifrag) directly -- same
+               ! data this loop would scatter, no reconstruction needed.
+               if (.not. GPUUseCompactODirect) then
+                  do itt=1,np
+                     ifrag=itt
+                     Kstart1=0
+                     do jtt=1,dcsubn(itt)
+                        Iblockatom=dcsub(itt,jtt)
+                        do itemp=quick_basis%first_basis_function(Iblockatom),quick_basis%last_basis_function(Iblockatom)
+                           Kstart2=0
+                           do jtt2=1,dcsubn(itt)
+                              Jblockatom=dcsub(itt,jtt2)
+                              if(DCLogic(jtt,jtt2,ifrag).eq.0)then
+                                 do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
+                                    quick_qm_struct%o(itemp,jtemp) = &
+                                          OneDCSub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
+                                          Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1,ifrag)
+                                 enddo
+                              endif
+                              Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
+                           enddo
                         enddo
+                        Kstart1=Kstart1+quick_basis%last_basis_function(Iblockatom)-quick_basis%first_basis_function(Iblockatom)+1
                      enddo
-                     Kstart1=Kstart1+quick_basis%last_basis_function(Iblockatom)-quick_basis%first_basis_function(Iblockatom)+1
                   enddo
-               enddo
-               ! Restore the pairs the reconstruction above has no source
-               ! for at all (see gapI/gapJ/gapVal's cache comment, above).
-               do gn=1,gapN
-                  quick_qm_struct%o(gapI(gn),gapJ(gn)) = gapVal(gn)
-               enddo
+                  ! Restore the pairs the reconstruction above has no source
+                  ! for at all (see gapI/gapJ/gapVal's cache comment, above).
+                  do gn=1,gapN
+                     quick_qm_struct%o(gapI(gn),gapJ(gn)) = gapVal(gn)
+                  enddo
+               endif
             endif
          endif
        endif

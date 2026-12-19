@@ -97,19 +97,21 @@
      ! dnc_cfmm_begin runs, deep inside the iteration, well after this
      ! gate is needed at the top of the cycle.
      !
-     ! Explicit DCLOCAL+DCLOCALFOCK opt-in (fixed 2026-12-17): every other
-     ! condition below (DivCon+densdiis+single-point+GPUUseCompactO+no
-     ! CFMM/DFT/MPI) is also true for an ordinary, already-production
-     ! DnC+DENSDIIS GPU job that never asked for this rewrite -- without
-     ! this line, THAT job would silently take the compact carry-forward
-     ! path too, validated so far only on the two Trp-cage jobs in
-     ! §18.8. Requiring both keywords here matches how Phase 1 (X) is
-     ! gated behind dcLocal (quick_method_module.f90) and keeps every
-     ! other qualifying job on the original, long-validated dense
+     ! Explicit DCLOCAL opt-in: every other condition below
+     ! (DivCon+densdiis+single-point+GPUUseCompactO+no CFMM/DFT/MPI) is
+     ! also true for an ordinary, already-production DnC+DENSDIIS GPU job
+     ! that never asked for this rewrite -- without this line, THAT job
+     ! would silently take the compact carry-forward path too. Gated
+     ! behind quick_method%dcLocal alone (2026-12-18: DCLOCALFOCK dropped
+     ! from this condition to match every other gate added this session,
+     ! which already consolidated to DCLOCAL alone -- this was the one
+     ! remaining holdout. dcLocalFock itself remains a separate,
+     ! independent diagnostic toggle below, unaffected by this), keeping
+     ! every other qualifying job on the original, long-validated dense
      ! GatherCompactO fold (the "else" branch below), unchanged.
      call get_environment_variable('QUICK_CFMM', status=envStatCFMM)
      GPUUseCompactODirect = quick_method%DivCon .and. quick_method%densdiis .and. &
-         quick_method%dcLocal .and. quick_method%dcLocalFock .and. &
+         quick_method%dcLocal .and. &
          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
          .not.quick_method%grad .and. .not.quick_method%opt .and. &
          .not.quick_method%freq .and. GPUUseCompactO .and. &
@@ -149,27 +151,25 @@
         else
 #endif
         if (GPUUseCompactODirect) then
-           ! Stage-1 cutover (ideas/quick_dnc_100k_audit §18.7/§18.8):
-           ! never let %o carry a prior cycle's 2e term at all -- Hcore
-           ! is constant across the whole SCF (fixed geometry), so just
-           ! reseed it directly every cycle instead of restoring a dense
-           ! oSave snapshot that, under this cutover, never actually
-           ! holds a complete two-electron Fock (GatherCompactO's fold
-           ! is skipped below; see GPUCompactOSaveBuf's own comment).
-           ! This satisfies get1e's own precondition for its
-           ! .not.deltaO branch (%o already correct on entry), so
-           ! get1e's deltaO=true branch -- which intentionally leaves %o
-           ! untouched -- is a no-op here, not a bug.
-           if (quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
-               .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
-               .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-               .not.quick_method%sadmo .and. &
-               .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
-               .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata) then
-              call BuildLocalOneElecDense(quick_qm_struct%o)
-           else
-              quick_qm_struct%o(:,:) = quick_qm_struct%oneElecO(:,:)
-           endif
+           ! Phase 5 (ideas/quick_dnc_100k_audit §18.20, 2026-12-18): this
+           ! branch used to reseed dense %o every cycle (either via
+           ! BuildLocalOneElecDense or the %oneElecO copy below) to satisfy
+           ! get1e's own internal precondition for its now-dormant
+           ! .not.deltaO branch. Traced every consumer of dense %o under
+           ! this gate and found none: Odivided -- the only thing that
+           ! would ever read %o to build Odcsub (the array actually
+           ! diagonalized, dnc_scf.f90) -- is itself bypassed in favor of
+           ! OdcsubFromCompact (dnc_scf.f90:646-650), which builds its OWN
+           ! local Hcore temp via the same BuildLocalOneElecDense call and
+           ! combines it with the compact 2e carry-forward
+           ! (GPUCompactOSaveBuf) directly, never touching %o. get1e's own
+           ! deltaO=true branch already leaves %o alone (dormant by
+           ! design), and get1e's .not.deltaO branch unconditionally
+           ! overwrites whatever %o held before get1e even looks at it.
+           ! So this reseed was pure dead work -- a full O(nbasis^2) dense
+           ! rebuild every cycle that nothing downstream ever read. Left
+           ! as a no-op; %o keeps whatever stale/zeroed value it has under
+           ! this gate, since nothing consumes it.
         else if(quick_method%dft) then
           quick_qm_struct%o = quick_qm_struct%oSave-quick_qm_struct%oxc
         else
@@ -603,7 +603,14 @@
      ! the broadcast value above (correct on every rank); on a non-MPI
      ! build quick_qm_struct%o is already the complete Fock matrix, so this
      ! is unchanged from before.
-     quick_qm_struct%oSave(:,:) = quick_qm_struct%o(:,:)
+     !
+     ! Phase 5 (ideas/quick_dnc_100k_audit §18.20, 2026-12-18): under
+     ! GPUUseCompactODirect, %oSave is never read back -- the restore this
+     ! comment describes only happens in the %dft/else branches above
+     ! (lines ~170-174), both skipped once GPUUseCompactODirect is true.
+     ! Skip the write under that gate; same dead-work removal as %o's own
+     ! reseed just above.
+     if (.not. GPUUseCompactODirect) quick_qm_struct%oSave(:,:) = quick_qm_struct%o(:,:)
 
   return
 
