@@ -12,7 +12,9 @@ subroutine electdiisdc(jscf,ierr)
      use quick_size_module, only: MIN_SCF
      use quick_divcon_module, only: np, nbasisdc, ODCSub, XDCSub, coDCSub, coDCSubtran, eValDCSub, &
                                     ODCSubtemp, VECtemp, Vtemp, EVAL1temp, IDEGEN1temp, nElecMP2Sub, &
-                                    mpi_dc_fragn, mpi_dc_frag, NNMax
+                                    mpi_dc_fragn, mpi_dc_frag, NNMax, &
+                                    GPUUseCompactODirect, GPUCompactOSaveBuf, GPUFragOffset, &
+                                    PDCSub, PDCSubOld, PDCSubHistory, GPUUseCompactDense
      use quick_basis_module, only: nbasis
      use quick_method_module, only: quick_method, adjust_Cutoff
      use quick_molspec_module, only: quick_molspec
@@ -363,6 +365,11 @@ subroutine electdiisdc(jscf,ierr)
 
    quick_qm_struct%denseOld(:,:) = quick_qm_struct%dense(:,:)
 
+   ! Phase 6 (§18.17 follow-up): PDCSubOld's own snapshot, same point and
+   ! cadence as denseOld's above -- see PDCSubOld's declaration comment
+   ! (quick_divcon_module.f90) for why this timing matters.
+   if (GPUUseCompactDense) PDCSubOld = PDCSub
+
    if (quick_method%debug)  call debug_SCF(jscf)
 
    ! Terminate Operator timer
@@ -629,7 +636,18 @@ endif
          !--------------------------------------------
          ! Form extract subsystem operator from full system
          !--------------------------------------------
-         call Odivided
+         ! Stage-1 cutover (ideas/quick_dnc_100k_audit §18.7/§18.8,
+         ! Option A continued): under GPUUseCompactODirect, dense %o
+         ! never had the two-electron term folded in at all, so
+         ! Odivided's plain read of %o would be Hcore-only -- extract
+         ! from the carried-forward compact buffer instead (same
+         ! GPUUseCompactODirect flag set once per cycle in
+         ! dnc_scf_operator.f90, not re-derived here).
+         if (GPUUseCompactODirect) then
+            call OdcsubFromCompact(GPUCompactOSaveBuf, GPUFragOffset)
+         else
+            call Odivided
+         endif
 
       !============================================
       ! Now begin to diag O of subsystems:
@@ -804,12 +822,24 @@ endif
                allerror(:,:,K)    = allerror(:,:,K+1)
                alloperator(:,:,K) = alloperator(:,:,K+1)
             enddo
+            if (GPUUseCompactDense) then
+               do K=1,quick_method%maxdiisscf-1
+                  PDCSubHistory(:,:,:,K) = PDCSubHistory(:,:,:,K+1)
+               enddo
+            endif
             islot = quick_method%maxdiisscf
          endif
          nddfinal = min(ndd,quick_method%maxdiisscf)
 
          allerror(:,:,islot)    = quick_qm_struct%dense(:,:) - quick_scratch%hold(:,:)
          alloperator(:,:,islot) = quick_qm_struct%dense(:,:)
+
+         ! Phase 6 (§18.17 follow-up fix): PDCSub gets the exact same
+         ! history slot, filled with the same raw (pre-mix) value
+         ! alloperator just got -- see PDCSubHistory's declaration
+         ! comment, quick_divcon_module.f90, for why dense and PDCSub
+         ! silently diverge without this.
+         if (GPUUseCompactDense) PDCSubHistory(:,:,:,islot) = PDCSub(:,:,:)
 
          ! Report the residual, which now decays, in place of the stagnant
          ! commutator norm the default path prints.
@@ -841,6 +871,18 @@ endif
                   quick_qm_struct%dense(:,:) = quick_qm_struct%dense(:,:) &
                         + COEFF(I)*alloperator(:,:,I)
                enddo
+
+               ! Phase 6 (§18.17 follow-up fix): the identical combination,
+               ! identical COEFF, applied to PDCSub instead of dense -- the
+               ! whole point being that reassembly(PDCSub) now equals the
+               ! SAME mixed density %dense just got, not the raw iterate
+               ! alloperator held before this combination ran.
+               if (GPUUseCompactDense) then
+                  PDCSub(:,:,:) = 0.0d0
+                  do I=1,nddfinal
+                     PDCSub(:,:,:) = PDCSub(:,:,:) + COEFF(I)*PDCSubHistory(:,:,:,I)
+                  enddo
+               endif
             endif
          endif
       endif
@@ -1040,7 +1082,8 @@ end subroutine electdiisdc
 !
 subroutine fermiSCF(efermi,jscf,fermi_ok)
    use quick_divcon_module, only: np, NNMax, dcsubn, dcsub, nbasisdc, eValDCSub, PDCSub, PDCSubtran, coDCSubtran, &
-                                   coDCSub, DCLogic, invDCOverlap, mpi_dc_fragn, mpi_dc_frag, SMatrixDCSub
+                                   coDCSub, DCLogic, invDCOverlap, mpi_dc_fragn, mpi_dc_frag, SMatrixDCSub, &
+                                   GPUFragOffset, GPUUseCompactO, PDCSubValid
    use quick_basis_module, only: quick_basis, nbasis
    use quick_method_module, only: quick_method
    use quick_molspec_module, only: quick_molspec
@@ -1079,6 +1122,15 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    ! (value,index) pairs for the MINLOC/MAXLOC reduction of the Fermi bracket.
    double precision :: ebuf_in(2), ebuf_out(2)
 
+   ! Phase 6 piece 1 (ideas/quick_dnc_100k_audit §18.12): sparse invDCOverlap
+   ! lookup, used in place of the dense invdcoverlap(Iblockatom,Jblockatom)
+   ! read at every production consumption site below, gated behind
+   ! quick_method%dcLocal alone (DCLOCAL/DCLOCALFOCK consolidated to one
+   ! keyword, 2026-12-18 -- see inidivcon.f90's BuildSparseDCOverlap
+   ! comment for the full story).
+   double precision :: wInvOv
+   double precision, external :: SparseInvDCOverlapLookup
+
    ! DCLOCALP diagnostic (ideas/quick_dnc_100k_audit, Track B phase 2 (S)
    ! prerequisite): fresh names, not reused from the reassembly loop above,
    ! so this check cannot accidentally alias that loop's own index state.
@@ -1087,6 +1139,7 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    integer :: i_trps, j_trps, itt_trps, jtt_trps, jtt2_trps, itemp_trps, &
               jtemp_trps, iblockatom_trps, jblockatom_trps, ifrag_trps, noff_trps
    logical :: dcLocalSkipS
+   logical :: dcLocalSkipDCOverlap
 
    myrank = 0
 #ifdef MPIV
@@ -1319,6 +1372,11 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
             do jtt2=1,dcsubn(itt)
                Jblockatom=dcsub(itt,jtt2)
                if(dclogic(itt,jtt,jtt2).eq.0)then
+                  if (quick_method%dcLocal) then
+                     wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
+                  else
+                     wInvOv = invdcoverlap(Iblockatom,Jblockatom)
+                  endif
                   do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                      i = Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1
                      j = Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1
@@ -1332,7 +1390,7 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
                      ! directly removes a dependency on the dense %s from
                      ! this loop unconditionally, not just under DCLOCAL.
                      aloc(i,j) = aloc(i,j) &
-                           + invdcoverlap(Iblockatom,Jblockatom)*SMatrixDCSub(i,j,ifrag)
+                           + wInvOv*SMatrixDCSub(i,j,ifrag)
                   enddo
                endif
                Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
@@ -1500,6 +1558,14 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
       enddo
    enddo
 
+   ! Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+   ! §18.12/§18.17): PDCSub now reflects a real reassembly for this geometry
+   ! (not the all-zero initialization from inidivcon.f90) -- safe for
+   ! BuildCompactDenseBuf/dnc_scf_operator.f90 to read from the NEXT
+   ! operator build onward. See PDCSubValid's own declaration comment
+   ! (quick_divcon_module.f90) for why this matters.
+   PDCSubValid = .true.
+
    !------------------------------------------------
    ! At this step, now we have Density matrix for subsystems for this cycle
    ! What we want to do is to transfer them to full-system density matrix
@@ -1521,9 +1587,14 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
             do jtt2=1,dcsubn(itt)
                Jblockatom=dcsub(itt,jtt2)
                if(dclogic(itt,jtt,jtt2).eq.0)then
+                  if (quick_method%dcLocal) then
+                     wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
+                  else
+                     wInvOv = invdcoverlap(Iblockatom,Jblockatom)
+                  endif
                   do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                      quick_qm_struct%dense(itemp,jtemp)= quick_qm_struct%dense(itemp,jtemp)+ &
-                           invdcoverlap(Iblockatom,Jblockatom)* &
+                           wInvOv* &
                            Pdcsub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
                            Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1,ifrag)
                   enddo
@@ -1572,6 +1643,8 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
        .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
        .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
 
+   dcLocalSkipDCOverlap = dcLocalSkipS
+
    temp=0.0d0
    if (dcLocalSkipS) then
       temp_qp = 0.0_16
@@ -1604,10 +1677,15 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
                do jtt2=1,dcsubn(itt)
                   Jblockatom=dcsub(itt,jtt2)
                   if(dclogic(itt,jtt,jtt2).eq.0)then
+                     if (quick_method%dcLocal) then
+                        wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
+                     else
+                        wInvOv = invdcoverlap(Iblockatom,Jblockatom)
+                     endif
                      do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                         i = Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1
                         j = Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1
-                        temp_qp = temp_qp + real(invdcoverlap(Iblockatom,Jblockatom),16) * &
+                        temp_qp = temp_qp + real(wInvOv,16) * &
                               real(quick_qm_struct%dense(itemp,jtemp),16) * real(SMatrixDCSub(i,j,ifrag),16)
                      enddo
                   endif
@@ -1698,6 +1776,34 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
       write(ioutfile,'(" DCLOCALP CHECK (coverage): max|dense| outside fragment-local pairs = ",e12.3,", ",i0," of ",i0," pairs exceed 1e-10 there")') &
             maxoffdense_trps, noff_trps, nbasis*nbasis
    endif
+
+   ! Phase 6 (ideas/quick_dnc_100k_audit §18.4 stage 2, "compact P"):
+   ! CheckCompactDenseStage1, read-only, zero production behavior change.
+   ! Gated on quick_method%dcLocal alone (2026-12-18: DCLOCAL and
+   ! DCLOCALFOCK consolidated to a single keyword, DCLOCAL, for every gate
+   ! added this session -- DCLOCALFOCK's own pre-existing, narrower
+   ! CheckLocalFockStage1/2 gate in dnc_scf_operator.f90 is untouched, a
+   ! separate decision). GPUUseCompactO confirms a GPU build with the
+   ! compact-O path actually active (it defaults .false. and is only ever
+   ! set .true. on that path, inidivcon.f90) -- it, not quick_method%bGPU
+   ! (which only exists at all when GPU/MPIV_GPU is defined at compile
+   ! time), is what gates GPUFragOffset -- the fragOffsetArr this check's
+   ! flat layout depends on -- actually being allocated. Serial/non-MPI
+   ! only for now (see the subroutine's own header comment). Gated via
+   ! #ifndef MPIV, NOT a runtime ".not. bMPI" check -- confirmed (job
+   ! 7528163, RESIDUEBASIS, 2026-12-18) that bMPI defaults .true.
+   ! (quick_mpi_module.f90) and is only ever flipped .false. by
+   ! check_quick_mpi, whose own call in main.f90 is commented out, so a
+   ! plain single-GPU quick.cuda run never flips it at all -- a runtime
+   ! ".not. bMPI" check here silently skipped this diagnostic on every
+   ! cycle of that run. Matches this file's own established convention
+   ! (every other serial-vs-MPI branch here is #ifdef MPIV, never a bare
+   ! runtime bMPI check outside one).
+#ifndef MPIV
+   if (quick_method%dcLocal .and. GPUUseCompactO .and. .not. dcLocalSkipDCOverlap) then
+      call CheckCompactDenseStage1(GPUFragOffset)
+   endif
+#endif
 
    diff = abs(temp - elecs)
    fermidone = (diff < etoler)

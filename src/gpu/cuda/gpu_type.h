@@ -46,6 +46,14 @@ struct gpu_calculated_type {
     // P/dense is NOT compacted: Coulomb terms read density at pairs that are
     // not guaranteed same-fragment, so dense is kept for correctness.
     gpu_buffer_type<QUICKDouble> *oCompact;
+    // Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+    // §18.17): per-fragment-block compact density, same flat layout/size as
+    // oCompact above (reuses the identical fragOffset prefix sums -- O and P
+    // share one compact layout, see §18.13). Uploaded fresh every SCF cycle
+    // from the host-side GPUCompactDenseBuf (quick_divcon_module.f90), read
+    // (never atomically written) by FOCK_COMPACT_READ_DENSE in
+    // gpu_get2e_subs.h. NULL unless use_compact_dense is active.
+    gpu_buffer_type<QUICKDouble> *denseCompact;
 #if defined(USE_LEGACY_ATOMICS)
     gpu_buffer_type<QUICKULL> *oULL;   // Unsigned long long int type O matrix
     gpu_buffer_type<QUICKULL> *obULL;  // Unsigned long long int type Ob matrix
@@ -100,6 +108,32 @@ struct gpu_cutoff_type {
     gpu_buffer_type<int> *fragBasisLocalIdx; // (nbasis, fragMaxOverlap) local index within each
     gpu_buffer_type<int> *fragOffset;        // (np+1) prefix-sum offsets into oCompact
     gpu_buffer_type<int> *fragNbasis;        // (np) each fragment's own local nbasisdc(itt)
+
+    // Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+    // §18.12/§18.17), uploaded by gpu_upload_compact_dense_map_ once per
+    // geometry, strictly under quick_method%dcLocal -- never populated
+    // otherwise, so FOCK_COMPACT_READ_DENSE's use_compact_dense gate always
+    // reads false and every job without DCLOCAL takes the original dense
+    // devSim.dense path unchanged.
+    //
+    // fragBasisBuffer1 mirrors fragBasisList's own (nbasis, fragMaxOverlap)
+    // shape: 1 if that occurrence's atom is in the owning fragment's
+    // DCBuffer1 (buffer-buffer) list, 0 otherwise -- lets the kernel
+    // reconstruct DCLogic's buffer1-buffer1 exclusion rule with a pure
+    // per-occurrence lookup (see BasisFragBuffer1, quick_divcon_module.f90).
+    gpu_buffer_type<int> *fragBasisBuffer1;
+
+    // Sparse, CSR-like invDCOverlap (mirrors DCOverlapOffset/Neighbor/Weight,
+    // quick_divcon_module.f90): per-atom neighbor list of atom-pair
+    // reassembly weights, needed by the kernel to weight a compact-P
+    // contribution exactly as CheckCompactDenseStage1's own read algorithm
+    // does. dcOverlapOffset has natomt+1 entries (0-based prefix sums,
+    // same convention as fragOffset); for atom i (0-based), its neighbors
+    // are dcOverlapNeighbor[dcOverlapOffset[i] : dcOverlapOffset[i+1]] with
+    // matching weights in dcOverlapWeight at the same positions.
+    gpu_buffer_type<int> *dcOverlapOffset;
+    gpu_buffer_type<int> *dcOverlapNeighbor;
+    gpu_buffer_type<QUICKDouble> *dcOverlapWeight;
 
     // Cutoff criteria
     QUICKDouble integralCutoff;
@@ -350,6 +384,19 @@ struct gpu_simulation_type {
     int fragOCompactSize; // total compact-O buffer size in elements (fragOffset[fragNp])
     QUICKDouble *dense;
     QUICKDouble *denseb;
+
+    // Phase 6 kernel-read cutover ("compactDense", see gpu_calculated_type::
+    // denseCompact and gpu_cutoff_type's fragBasisBuffer1/dcOverlap* above).
+    // use_compact_dense selects FOCK_COMPACT_READ_DENSE's compact read path
+    // over the dense devSim.dense read above; NULL/false (the fallback) for
+    // every job outside the DCLOCAL-gated single-point DnC+DENSDIIS path --
+    // see gpu_upload_compact_dense_map_'s own gate, gpu.cu.
+    bool use_compact_dense;
+    QUICKDouble *denseCompact;
+    int *fragBasisBuffer1;
+    int *dcOverlapOffset;
+    int *dcOverlapNeighbor;
+    QUICKDouble *dcOverlapWeight;
 
     // OEPROP
     QUICKDouble *esp_electronic;

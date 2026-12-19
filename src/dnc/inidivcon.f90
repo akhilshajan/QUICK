@@ -39,14 +39,16 @@ subroutine inidivcon(natomsaved)
                                  DCCoren, DCBuffer1n, DCBuffer2n, DCSubn, nBasisDC, &
                                  nElecDCSub, selectNN, nElecMP2Sub, DCSubn1, &
                                  DCOverlap, DCConnect, kShellS, kShellF, DCLogic, &
-                                 invDCOverlap, ODCSub, PDCSub, XDCSub, SMatrixDCSub, &
+                                 invDCOverlap, ODCSub, PDCSub, PDCSubOld, PDCSubHistory, XDCSub, SMatrixDCSub, &
                                  coDCSub, PDCSubtran, coDCSubtran, OneDCSub, &
                                  OBDCSub, PBDCSub, cobDCSub, PBDCSubtran, cobDCSubtran, &
                                  eValDCSub, eValbDCSub, disDivMFCC, np, NNMax, npsaved, &
                                  selectC, charge, spin, selectN, selectCA, ccharge, &
                                  mpi_dc_fragn, mpi_dc_frag, mpi_dc_nbasis, BasisFragMaxOverlap, &
-                                 BasisFragCount, BasisFragList, BasisFragLocalIdx, &
-                                 GPUFragOffset, GPUUseCompactO, GPUCompactOBuf
+                                 BasisFragCount, BasisFragList, BasisFragLocalIdx, BasisFragBuffer1, &
+                                 GPUFragOffset, GPUUseCompactO, GPUCompactOBuf, GPUCompactOSaveBuf, &
+                                 GPUUseCompactDense, GPUCompactDenseBuf, PDCSubValid, &
+                                 DCOverlapOffset, DCOverlapNeighbor, DCOverlapWeight
   use quick_basis_module, only: quick_basis, nbasis, jshell, dense_prim_tables
   use quick_method_module, only: quick_method
   use quick_molspec_module, only: quick_molspec, natom, xyz
@@ -94,6 +96,13 @@ subroutine inidivcon(natomsaved)
   integer, PARAMETER :: ownmax = 15
   integer,dimension (ownmax) :: incore,inbuff ! Reads DNC files line by line
   integer :: nfrags
+  ! Phase 6 memory-footprint goal (ideas/quick_dnc_100k_audit Sec 18.14/
+  ! 18.16): skips the dense dcoverlap/invdcoverlap(natomt,natomt)
+  ! allocation entirely once piece 1's sparse construction/lookup
+  ! (BuildSparseDCOverlap/CheckSparseDCOverlapStage1/
+  ! SparseInvDCOverlapLookup) covers every consumer. Same exclusion
+  ! list as dcLocalSkipFullx/dcLocalSkipS/dcLocalSkipOne.
+  logical :: dcLocalSkipDCOverlap
   ! Reduced copies of the fragment distribution used only by the
   ! unsupported-combination check further down. Declared here rather than
   ! under a guard because the check is the only consumer either way.
@@ -263,6 +272,13 @@ subroutine inidivcon(natomsaved)
   !-------------------END MPI/ALL NODES--------------------------------
 #endif
 
+  dcLocalSkipDCOverlap = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+      .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+      .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+      .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+      .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+      .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
   ! Allocate Varibles
 
   allocate(selectC(np+2),charge(np),spin(np))
@@ -288,8 +304,21 @@ subroutine inidivcon(natomsaved)
   allocate(dccoren(np))
   allocate(dcbuffer1n(np))
   allocate(dcbuffer2n(np))
-  allocate(dcoverlap(natomt,natomt))
-  allocate(invdcoverlap(natomt,natomt))
+  ! Phase 6 memory-footprint goal (ideas/quick_dnc_100k_audit Sec 18.14-
+  ! 18.16): skips this allocation once BuildSparseDCOverlap (below)
+  ! covers every real consumer. A first attempt at this (2026-12-18,
+  ! §18.15) broke the SCF energy for an unrelated reason: BuildOneEWeight
+  ! (this file) used to read size(invDCOverlap,1) to learn natomt --
+  ! undefined behavior once this array is unallocated, which silently
+  ! undersized cnt/invOneEOverlap and corrupted the heap (root-caused via
+  ! ASAN on Isilon/Linux, §18.16: AddressSanitizer bad-free inside
+  ! electdiisdc, traced back to BuildOneEWeight's bogus natomt). Fixed by
+  ! sourcing natomt from quick_molspec%natom instead -- with that fix,
+  ! this allocation-skip is safe.
+  if (.not. dcLocalSkipDCOverlap) then
+     allocate(dcoverlap(natomt,natomt))
+     allocate(invdcoverlap(natomt,natomt))
+  endif
   allocate(nbasisdc(np))
   allocate(nelecdcsub(np))
   allocate(disdivmfcc(np,np))
@@ -938,6 +967,7 @@ subroutine inidivcon(natomsaved)
      !-----------------------------------------------------------------
      ! Fisrt, is overlap. Notice, it's not overlap integral
      !
+     if (.not. dcLocalSkipDCOverlap) then
      do i=1,natomt
         do j=1,natomt
            dcoverlap(i,j)=0
@@ -978,6 +1008,7 @@ subroutine inidivcon(natomsaved)
            endif
         enddo
      enddo
+     endif
 
      ! try to block and find connection matrix
      do kk=1,np
@@ -1014,6 +1045,23 @@ subroutine inidivcon(natomsaved)
            enddo
         enddo
      enddo
+
+     ! Phase 6 piece 1 (ideas/quick_dnc_100k_audit §18.12): sparse
+     ! DCOverlap/invDCOverlap construction, built alongside the dense
+     ! array just completed above -- diagnostic-validated against it
+     ! before anything consumes it. Gated behind quick_method%dcLocal
+     ! alone (2026-12-18: DCLOCAL and DCLOCALFOCK consolidated to a single
+     ! keyword for every gate added this session -- DCLOCALFOCK's own
+     ! pre-existing, narrower CheckLocalFockStage1/2 gate in
+     ! dnc_scf_operator.f90 is untouched, a separate decision), never
+     ! inherited from the broader DnC+DENSDIIS capability check,
+     ! serial/non-MPI only for now, matching Phase 6 Stage 1's own scope.
+#ifndef MPIV
+     if (quick_method%dcLocal) then
+        call BuildSparseDCOverlap(natomt)
+        if (.not. dcLocalSkipDCOverlap) call CheckSparseDCOverlapStage1(natomt)
+     endif
+#endif
 
      !-------------------MPI/MASTER---------------------------------------
   endif masterwork_inidivcon_setvar
@@ -1053,6 +1101,7 @@ subroutine inidivcon(natomsaved)
    allocate(codcsubtran(NNmax,NNmax,nfrags))
    allocate(Pdcsub(NNmax,NNmax,nfrags))
    allocate(Pdcsubtran(NNmax,NNmax,nfrags))
+   allocate(PdcsubOld(NNmax,NNmax,nfrags))
    allocate(Xdcsub(NNmax,NNmax,nfrags))
    allocate(Smatrixdcsub(NNmax,NNmax,nfrags))
    allocate(evaldcsub(NNmax,nfrags))
@@ -1068,6 +1117,8 @@ subroutine inidivcon(natomsaved)
    ! only allocated on the line above now.
    Pdcsub = 0.0d0
    Pdcsubtran = 0.0d0
+   PdcsubOld = 0.0d0
+   PDCSubValid = .false.
 
    ! The beta set has to be distributed on the same footing as the alpha set.
    ! Leaving it global while the alpha arrays are local would mean uelectdiisdc
@@ -1245,6 +1296,75 @@ subroutine inidivcon(natomsaved)
                  &",i0," elements")') GPUFragOffset(np)
               call flush(iOutfile)
            endif
+
+           ! Persistent compact carry-forward of the 2e term (see its own
+           ! declaration comment, quick_divcon_module.f90). Re-allocated
+           ! alongside GPUCompactOBuf every time the geometry changes;
+           ! the very first SCF cycle on a fresh geometry is always
+           ! .not.deltaO, which SETs (not ADDs) this buffer in
+           ! dnc_scf_operator.f90, so leaving it uninitialized here is
+           ! safe.
+           if (allocated(GPUCompactOSaveBuf)) deallocate(GPUCompactOSaveBuf)
+           allocate(GPUCompactOSaveBuf(GPUFragOffset(np)))
+
+           ! Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_
+           ! 100k_audit §18.12/§18.17): upload the sparse invDCOverlap CSR
+           ! (DCOverlapOffset/Neighbor/Weight, piece 1) + the buffer1-
+           ! exclusion flags (BasisFragBuffer1, Stage 1) so the 2e-integral
+           ! kernel can read density values via FOCK_COMPACT_READ_DENSE
+           ! instead of a dense devSim.dense array -- see gpu_get2e_subs.h.
+           ! Strictly gated behind quick_method%dcLocal: without that
+           ! keyword this block never runs, GPUUseCompactDense stays at its
+           ! module default of .false., and the kernel macro always falls
+           ! back to the original, unconditional dense read -- zero
+           ! behavior change for every job that doesn't ask for this.
+           ! Serial/non-MPI only for now, matching BuildSparseDCOverlap's
+           ! own #ifndef MPIV scope (the sparse CSR this reuses is only
+           ! ever built there); restricted to closed-shell (not UNRST),
+           ! matching gpu_upload_compact_dense_map_'s own OSHELL guard.
+#ifndef MPIV
+           if (quick_method%dcLocal .and. .not.quick_method%cfmm .and. &
+               .not.quick_method%sadmo .and. &
+               .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+               .not.quick_method%unrst .and. .not.quick_method%dipole .and. &
+               .not.quick_method%writeqmdata) then
+              call gpu_upload_compact_dense_map(natomt, size(DCOverlapNeighbor), &
+                 DCOverlapOffset, DCOverlapNeighbor, DCOverlapWeight, BasisFragBuffer1)
+              call gpu_get_use_compact_dense(GPUUseCompactDense)
+
+              if (master) then
+                 write(iOutfile,'(" @ DEBUG [DnC+DENSDIIS, single-point]: gpu_get_use_compact_dense &
+                    &returned, GPUUseCompactDense=",l1)') GPUUseCompactDense
+                 call flush(iOutfile)
+              endif
+
+              if (GPUUseCompactDense) then
+                 if (allocated(GPUCompactDenseBuf)) deallocate(GPUCompactDenseBuf)
+                 allocate(GPUCompactDenseBuf(GPUFragOffset(np)))
+                 if (master) then
+                    write(iOutfile,'(" @ DEBUG [DnC+DENSDIIS, single-point]: GPUCompactDenseBuf &
+                       &allocated, ",i0," elements")') GPUFragOffset(np)
+                    call flush(iOutfile)
+                 endif
+
+                 ! Phase 6 (§18.17 follow-up fix): PDCSub's own DENSDIIS
+                 ! history, same shape as PDCSub plus a maxdiisscf slot
+                 ! dimension, mirroring alloperator(nbasis,nbasis,
+                 ! maxdiisscf) one-for-one but per fragment block -- see
+                 ! PDCSubHistory's declaration comment, quick_divcon_
+                 ! module.f90, and dnc_scf.f90's DENSDIIS block for where
+                 ! it gets filled/combined. Allocated only when
+                 ! GPUUseCompactDense actually ends up true, like
+                 ! GPUCompactDenseBuf above -- this is exactly the
+                 ! fragment-local, bounded-size array the memory concern
+                 ! that motivated compactDense in the first place rules
+                 ! out keeping around unconditionally.
+                 if (allocated(PDCSubHistory)) deallocate(PDCSubHistory)
+                 allocate(PDCSubHistory(NNmax,NNmax,nfrags,quick_method%maxdiisscf))
+                 PDCSubHistory = 0.0d0
+              endif
+           endif
+#endif
         else if (master) then
            write(iOutfile,'(" @ DEBUG [DnC+DENSDIIS, single-point]: compact-O not supported &
               &on this GPU build (legacy atomics and/or open-shell); falling back to dense O")')
@@ -1279,14 +1399,24 @@ end subroutine inidivcon
 ! rank rather than needing its own broadcast. Called once, lazily, from
 ! Onedivided, the first consumer that needs it.
 subroutine BuildOneEWeight
-  use quick_divcon_module, only: np, dcsubn, dcsub, DCLogic, invDCOverlap, invOneEOverlap
+  use quick_divcon_module, only: np, dcsubn, dcsub, DCLogic, invOneEOverlap
+  use quick_molspec_module, only: quick_molspec
   implicit none
   integer :: itt, jtt, jtt2, Iblockatom, Jblockatom, natomt
   integer, allocatable :: cnt(:,:)
 
   if (allocated(invOneEOverlap)) return
 
-  natomt = size(invDCOverlap,1)
+  ! natomt used to be read off size(invDCOverlap,1) -- convenient since
+  ! invDCOverlap happened to always be allocated (natomt,natomt), but
+  ! size() on an unallocated array is undefined behavior. Phase 6
+  ! (ideas/quick_dnc_100k_audit Sec 18.15/18.16) needs invDCOverlap's
+  ! dense allocation to become conditional, which exposed this: with it
+  ! unallocated, size() silently returned garbage, undersizing cnt/
+  ! invOneEOverlap and corrupting the heap. quick_molspec%natom is the
+  ! real, always-available source (same value inidivcon's caller passes
+  ! in as natomsaved, main.f90:256) and has no such dependency.
+  natomt = quick_molspec%natom
   allocate(cnt(natomt,natomt))
   cnt = 0
 
@@ -2095,11 +2225,12 @@ end subroutine write_frag_xyz
 !
 subroutine BuildBasisFragMap
   use quick_divcon_module, only: np, dcsubn, dcsub, BasisFragCount, BasisFragList, &
-                                 BasisFragLocalIdx, BasisFragMaxOverlap
+                                 BasisFragLocalIdx, BasisFragMaxOverlap, BasisFragBuffer1, &
+                                 DCBuffer1, DCBuffer1n
   use quick_basis_module, only: quick_basis, nbasis
   implicit none
 
-  integer :: itt, jtt, iblockatom, itemp, a, kstart1
+  integer :: itt, jtt, iblockatom, itemp, a, kstart1, m, isbuffer1
 
   ! Pass 1: count, per basis index, how many fragments contain it.
   if (.not. allocated(BasisFragCount)) allocate(BasisFragCount(nbasis))
@@ -2122,16 +2253,29 @@ subroutine BuildBasisFragMap
   ! within that fragment's own ODCSub/PDCSub block.
   if (allocated(BasisFragList)) deallocate(BasisFragList)
   if (allocated(BasisFragLocalIdx)) deallocate(BasisFragLocalIdx)
+  if (allocated(BasisFragBuffer1)) deallocate(BasisFragBuffer1)
   allocate(BasisFragList(nbasis,BasisFragMaxOverlap))
   allocate(BasisFragLocalIdx(nbasis,BasisFragMaxOverlap))
+  allocate(BasisFragBuffer1(nbasis,BasisFragMaxOverlap))
   BasisFragList = 0
   BasisFragLocalIdx = 0
+  BasisFragBuffer1 = 0
   BasisFragCount = 0
 
   do itt=1,np
      kstart1=0
      do jtt=1,dcsubn(itt)
         iblockatom = dcsub(itt,jtt)
+        ! Matches DCLogic's own construction (inidivcon.f90, the
+        ! dcoverlap/dclogic build block) exactly: an atom is "buffer1" for
+        ! THIS fragment iff it appears in that fragment's own DCBuffer1 list.
+        isbuffer1 = 0
+        do m=1,DCBuffer1n(itt)
+           if (DCBuffer1(itt,m) == iblockatom) then
+              isbuffer1 = 1
+              exit
+           endif
+        enddo
         do itemp=quick_basis%first_basis_function(iblockatom), &
                  quick_basis%last_basis_function(iblockatom)
            a = itemp
@@ -2139,6 +2283,7 @@ subroutine BuildBasisFragMap
            BasisFragList(a,BasisFragCount(a)) = itt
            BasisFragLocalIdx(a,BasisFragCount(a)) = &
               kstart1 + itemp - quick_basis%first_basis_function(iblockatom) + 1
+           BasisFragBuffer1(a,BasisFragCount(a)) = isbuffer1
         enddo
         kstart1 = kstart1 + quick_basis%last_basis_function(iblockatom) - &
                             quick_basis%first_basis_function(iblockatom) + 1
@@ -2146,6 +2291,287 @@ subroutine BuildBasisFragMap
   enddo
 
 end subroutine BuildBasisFragMap
+
+!-------------------------------------------------------------------
+! BuildSparseDCOverlap (ideas/quick_dnc_100k_audit §18.12, Phase 6 piece 1)
+!-------------------------------------------------------------------
+! Builds DCOverlapOffset/DCOverlapNeighbor/DCOverlapWeight -- a sparse,
+! CSR-like equivalent of the dense invDCOverlap(natomt,natomt) array --
+! WITHOUT ever allocating an O(natomt^2) array anywhere in this
+! construction (the Track A/§9.2 problem this piece fixes). Exactly
+! replicates DCOverlap's own definition (this file's masterwork_
+! inidivcon_setvar section, the "Fisrt, is overlap" block): for each
+! fragment, every (core,core) atom pair and every (core,buffer1)/
+! (buffer1,core) pair is one occurrence; DCOverlap(i,j) is the TOTAL
+! occurrence count across every fragment, invDCOverlap(i,j)=1/DCOverlap(i,j).
+!
+! Three passes, each O(natomt + total fragment-local pairs) -- NOT
+! O(natomt^2) -- since DnC fragment sizes are bounded by the method's own
+! locality, not by system size:
+!   1. Emit one RAW (possibly-duplicate) occurrence per (atom,atom) pair,
+!      mirroring the dense loop's own increments exactly (including its
+!      explicit core-buffer1 symmetrization -- core-core is naturally
+!      symmetric from the double loop itself).
+!   2. Bucket the raw occurrences by their first atom (counting sort),
+!      using one O(natomt) offset array, reused -- not O(natomt^2).
+!   3. Within each atom's own (small, bounded) bucket, sort (insertion
+!      sort -- bucket sizes are bounded by DnC's own fragment-overlap
+!      locality, not by natomt) and merge duplicate neighbors into a
+!      single summed count, then invert to get the final weight. Done
+!      once to size the final arrays, once more to fill them.
+!
+! Built ALONGSIDE the existing dense DCOverlap/invDCOverlap this round,
+! not replacing it -- diagnostic-validated against it
+! (CheckSparseDCOverlapStage1, below) before anything consumes it, per
+! the project's standing diagnostic-first discipline. Serial/non-MPI
+! only for now (matching Phase 6 Stage 1's own scope); call site is
+! gated behind quick_method%dcLocal alone (DCLOCAL/DCLOCALFOCK
+! consolidated to one keyword, 2026-12-18).
+!-------------------------------------------------------------------
+subroutine BuildSparseDCOverlap(natomt)
+  use quick_divcon_module, only: np, dccoren, dccore, dcbuffer1n, dcbuffer1, &
+      DCOverlapOffset, DCOverlapNeighbor, DCOverlapWeight
+  implicit none
+
+  integer, intent(in) :: natomt
+
+  integer :: i, j, j2, itemp, jtemp, nraw, iraw, ipos, k, m
+  integer, allocatable :: rawI(:), rawJ(:), tempOffset(:), fillPos(:), bucketJ(:)
+  integer :: bucketStart, bucketEnd, bucketLen, nmerged
+
+  ! Pass 1a: count total raw occurrences (same traversal as the dense
+  ! construction, just counting instead of incrementing).
+  nraw = 0
+  do i=1,np
+     do j=1,dccoren(i)
+        nraw = nraw + dccoren(i)
+        nraw = nraw + 2*dcbuffer1n(i)
+     enddo
+  enddo
+
+  allocate(rawI(nraw), rawJ(nraw))
+
+  ! Pass 1b: fill the raw occurrence list.
+  iraw = 0
+  do i=1,np
+     do j=1,dccoren(i)
+        itemp=dccore(i,j)
+        do j2=1,dccoren(i)
+           jtemp=dccore(i,j2)
+           iraw = iraw + 1
+           rawI(iraw) = itemp
+           rawJ(iraw) = jtemp
+        enddo
+        do j2=1,dcbuffer1n(i)
+           jtemp=dcbuffer1(i,j2)
+           iraw = iraw + 1
+           rawI(iraw) = itemp
+           rawJ(iraw) = jtemp
+           iraw = iraw + 1
+           rawI(iraw) = jtemp
+           rawJ(iraw) = itemp
+        enddo
+     enddo
+  enddo
+
+  ! Pass 2: bucket the raw list by its first atom (counting sort), one
+  ! O(natomt) offset array, reused -- not O(natomt^2).
+  allocate(tempOffset(0:natomt))
+  tempOffset = 0
+  do iraw=1,nraw
+     tempOffset(rawI(iraw)) = tempOffset(rawI(iraw)) + 1
+  enddo
+  do i=1,natomt
+     tempOffset(i) = tempOffset(i) + tempOffset(i-1)
+  enddo
+
+  allocate(bucketJ(nraw), fillPos(natomt))
+  do i=1,natomt
+     fillPos(i) = tempOffset(i-1)
+  enddo
+  do iraw=1,nraw
+     i = rawI(iraw)
+     fillPos(i) = fillPos(i) + 1
+     bucketJ(fillPos(i)) = rawJ(iraw)
+  enddo
+  deallocate(fillPos, rawI, rawJ)
+
+  ! Pass 3a: for each atom's own bucket, sort and merge duplicate
+  ! neighbors to count how many UNIQUE neighbors this atom has, to size
+  ! the final arrays.
+  if (allocated(DCOverlapOffset)) deallocate(DCOverlapOffset)
+  allocate(DCOverlapOffset(0:natomt))
+  DCOverlapOffset = 0
+
+  do i=1,natomt
+     bucketStart = tempOffset(i-1) + 1
+     bucketEnd = tempOffset(i)
+     bucketLen = bucketEnd - bucketStart + 1
+     if (bucketLen <= 0) cycle
+     call insertion_sort_sub(bucketJ(bucketStart:bucketEnd), bucketLen)
+     nmerged = 0
+     k = bucketStart
+     do while (k <= bucketEnd)
+        m = k
+        do while (m < bucketEnd)
+           if (bucketJ(m+1) /= bucketJ(k)) exit
+           m = m + 1
+        enddo
+        nmerged = nmerged + 1
+        k = m + 1
+     enddo
+     DCOverlapOffset(i) = nmerged
+  enddo
+
+  do i=1,natomt
+     DCOverlapOffset(i) = DCOverlapOffset(i) + DCOverlapOffset(i-1)
+  enddo
+
+  if (allocated(DCOverlapNeighbor)) deallocate(DCOverlapNeighbor)
+  if (allocated(DCOverlapWeight)) deallocate(DCOverlapWeight)
+  allocate(DCOverlapNeighbor(DCOverlapOffset(natomt)))
+  allocate(DCOverlapWeight(DCOverlapOffset(natomt)))
+
+  ! Pass 3b: re-walk each atom's already-sorted bucket (still intact from
+  ! pass 3a), write the final merged (neighbor, 1/count) pairs into the
+  ! flat output arrays at this atom's final offset.
+  do i=1,natomt
+     bucketStart = tempOffset(i-1) + 1
+     bucketEnd = tempOffset(i)
+     bucketLen = bucketEnd - bucketStart + 1
+     if (bucketLen <= 0) cycle
+     ipos = DCOverlapOffset(i-1)
+     k = bucketStart
+     do while (k <= bucketEnd)
+        m = k
+        do while (m < bucketEnd)
+           if (bucketJ(m+1) /= bucketJ(k)) exit
+           m = m + 1
+        enddo
+        ipos = ipos + 1
+        DCOverlapNeighbor(ipos) = bucketJ(k)
+        DCOverlapWeight(ipos) = 1.0d0 / dble(m - k + 1)
+        k = m + 1
+     enddo
+  enddo
+
+  deallocate(bucketJ, tempOffset)
+
+end subroutine BuildSparseDCOverlap
+
+!-------------------------------------------------------------------
+! insertion_sort_sub: small helper, sorts an integer array in place.
+! Used only by BuildSparseDCOverlap, on bucket slices that are bounded
+! by DnC's own fragment-overlap locality (not by system size), so O(n^2)
+! insertion sort is appropriate here, not a performance concern.
+!-------------------------------------------------------------------
+subroutine insertion_sort_sub(arr, n)
+  implicit none
+  integer, intent(in) :: n
+  integer, intent(inout) :: arr(n)
+  integer :: i, key, j
+  do i=2,n
+     key = arr(i)
+     j = i - 1
+     do while (j >= 1)
+        if (arr(j) <= key) exit
+        arr(j+1) = arr(j)
+        j = j - 1
+     enddo
+     arr(j+1) = key
+  enddo
+end subroutine insertion_sort_sub
+
+!-------------------------------------------------------------------
+! CheckSparseDCOverlapStage1 (ideas/quick_dnc_100k_audit §18.12, Phase 6
+! piece 1): diagnostic only, read-only, zero production behavior change.
+! Confirms BuildSparseDCOverlap's sparse (DCOverlapOffset/Neighbor/
+! Weight) reconstruction is EXACTLY equivalent to the existing dense
+! invDCOverlap(natomt,natomt) array it was built alongside -- both
+! directions: every sparse entry matches the dense value at that (i,j),
+! AND every nonzero dense entry has a corresponding sparse entry (so the
+! sparse structure isn't silently missing anything the dense one has).
+!-------------------------------------------------------------------
+subroutine CheckSparseDCOverlapStage1(natomt)
+  use quick_divcon_module, only: invDCOverlap, DCOverlapOffset, DCOverlapNeighbor, DCOverlapWeight
+  use quick_files_module, only: iOutFile
+  implicit none
+
+  integer, intent(in) :: natomt
+  integer :: i, j, k, kk, nsparse, ndense_nonzero, nmismatch, nmissing
+  double precision :: maxdiff, diffval
+  logical :: found
+
+  maxdiff = 0.0d0
+  nmismatch = 0
+  nsparse = 0
+
+  ! Direction 1: every sparse entry must match the dense value exactly.
+  do i=1,natomt
+     do k=DCOverlapOffset(i-1)+1, DCOverlapOffset(i)
+        nsparse = nsparse + 1
+        j = DCOverlapNeighbor(k)
+        diffval = abs(DCOverlapWeight(k) - invDCOverlap(i,j))
+        if (diffval > maxdiff) maxdiff = diffval
+        if (diffval > 1.0d-12) nmismatch = nmismatch + 1
+     enddo
+  enddo
+
+  ! Direction 2: every nonzero dense entry must appear in the sparse
+  ! structure (so nothing is silently dropped).
+  ndense_nonzero = 0
+  nmissing = 0
+  do i=1,natomt
+     do j=1,natomt
+        if (invDCOverlap(i,j) /= 0.0d0) then
+           ndense_nonzero = ndense_nonzero + 1
+           found = .false.
+           do kk=DCOverlapOffset(i-1)+1, DCOverlapOffset(i)
+              if (DCOverlapNeighbor(kk) == j) then
+                 found = .true.
+                 exit
+              endif
+           enddo
+           if (.not. found) nmissing = nmissing + 1
+        endif
+     enddo
+  enddo
+
+  write(iOutFile,'(" DCLOCALSPARSEOVERLAP CHECK: ",i0," sparse entries, ",i0," nonzero dense entries, &
+     &",i0," value mismatches (max|diff|=",es12.4,"), ",i0," dense entries missing from sparse")') &
+     nsparse, ndense_nonzero, nmismatch, maxdiff, nmissing
+  call flush(iOutFile)
+
+end subroutine CheckSparseDCOverlapStage1
+
+!-------------------------------------------------------------------
+! SparseInvDCOverlapLookup (ideas/quick_dnc_100k_audit §18.12, Phase 6
+! piece 1): drop-in replacement for a dense invDCOverlap(iatom,jatom)
+! read, sourced from the sparse DCOverlapOffset/Neighbor/Weight
+! structure instead. Linear search over atom iatom's own (small,
+! bounded-degree) neighbor bucket -- no O(natomt) or O(natomt^2) cost.
+! Returns 0.0d0 if jatom isn't a neighbor, matching the dense array's
+! own default-zero behavior exactly (confirmed equivalent for every
+! nonzero entry by CheckSparseDCOverlapStage1 above). Callers must gate
+! their own use of this on quick_method%dcLocal explicitly (DCLOCAL/
+! DCLOCALFOCK consolidated to one keyword, 2026-12-18) -- this function
+! itself has no gate, since it's a pure lookup with no knowledge of the
+! caller's context.
+!-------------------------------------------------------------------
+double precision function SparseInvDCOverlapLookup(iatom, jatom)
+  use quick_divcon_module, only: DCOverlapOffset, DCOverlapNeighbor, DCOverlapWeight
+  implicit none
+  integer, intent(in) :: iatom, jatom
+  integer :: k
+
+  SparseInvDCOverlapLookup = 0.0d0
+  do k=DCOverlapOffset(iatom-1)+1, DCOverlapOffset(iatom)
+     if (DCOverlapNeighbor(k) == jatom) then
+        SparseInvDCOverlapLookup = DCOverlapWeight(k)
+        return
+     endif
+  enddo
+end function SparseInvDCOverlapLookup
 
 ! Gathers the GPU's compact per-fragment-block O buffer (written by
 ! FOCK_ATOMIC_ADD_O in the 2e-integral kernel, see 9.14 design notes) back
@@ -2520,6 +2946,421 @@ subroutine CheckLocalFockStage2(compactO, fragOffsetArr, oBeforeFar)
 end subroutine CheckLocalFockStage2
 
 !-----------------------------------------------------------------
+! Two-electron ENERGY canonicalization diagnostic (ideas/
+! quick_dnc_100k_audit §18.6/§18.7, Option A): validates, read-only,
+! that a "canonical owning fragment per basis pair" scheme can
+! correctly reconstruct the SCALAR two-electron energy contribution
+! directly from compactO, without ever materializing a dense
+! (nbasis,nbasis) buffer -- the piece that broke the first stage-1
+! production attempt (§18.6). getCshellEriEnergy's dense energy trace
+! (E = 0.5*sum[P*(O+Hcore)]) needs the complete two-electron Fock in
+! dense %o; compactO's own replication rule (every fragment containing
+! a given (i,j) holds an identical copy -- see FOCK_ATOMIC_ADD_O and
+! GatherCompactO's own header comment) means a naive per-fragment
+! accumulation of compactO values would multi-count any pair covered
+! by more than one fragment, by exactly its coverage multiplicity.
+!
+! Canonical owner of pair (itemp,jtemp): the smallest-indexed fragment
+! covering both, found via BasisFragList's reverse lookup
+! (BuildBasisFragMap, this file), which is already sorted ascending by
+! fragment index (built by a do itt=1,np loop, in order) -- so finding
+! it is a bounded (BasisFragMaxOverlap^2 worst case, not
+! nbasis-dependent) intersection scan over an existing data structure,
+! not a new one.
+!
+! Called from scf_operatordc right after GatherCompactO, same gate and
+! same restriction to non-deltaO (full-rebuild) cycles as
+! CheckLocalFockStage1 (see its own header comment for why): at this
+! point in the cycle, quick_qm_struct%o = oneElecO + G_2e (the fold has
+! already happened, CFMM's far-field add has not yet run), so
+! E2eDenseRef = 0.5*sum(dense(P) .* (o - oneElecO)) is a simple,
+! trustworthy dense-trace ground truth for the identical quantity.
+! Changes no SCF output.
+!-----------------------------------------------------------------
+subroutine CheckLocalEnergyStage1(compactO, fragOffsetArr)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC, mpi_dc_fragn, mpi_dc_frag, &
+      BasisFragList, BasisFragCount
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_method_module, only: quick_method
+  use quick_files_module, only: iOutFile
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
+  implicit none
+
+  double precision, intent(in) :: compactO(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+
+  integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp, li, lj, nb, base
+  integer :: ifrag, myrank, owner, ii, jj
+  double precision :: e2eCompact, e2eDenseRef, ovalue
+  double precision, allocatable :: tempOneE(:,:)
+  logical :: dcLocalSkipOne
+
+  ! quick_qm_struct%oneElecO is not allocated once DCLOCAL phase 3 is
+  ! live (quick_calculated_module.f90 -- same gate) -- mirror
+  ! CheckLocalFockStage1's own handling rather than read it directly.
+  dcLocalSkipOne = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+      .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+      .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+      .not.quick_method%sadmo .and. &
+      .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+      .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+  if (dcLocalSkipOne) then
+     allocate(tempOneE(nbasis,nbasis))
+     call BuildLocalOneElecDense(tempOneE)
+  endif
+
+  e2eCompact = 0.0d0
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) then
+     myrank = quick_comm_rank
+  endif
+
+  do ifrag=1, mpi_dc_fragn(myrank)
+     i = mpi_dc_frag(myrank, ifrag)
+#else
+  do i=1,np
+     ifrag=i
+#endif
+     nb = nBasisDC(i)
+     base = fragOffsetArr(i-1)
+     kstart1=0
+     do jxiao=1,dcsubn(i)
+        j=dcsub(i,jxiao)
+        do itemp=quick_basis%first_basis_function(j),quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2=0
+           do jxiao2=1,dcsubn(i)
+              j2=dcsub(i,jxiao2)
+              do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp - quick_basis%first_basis_function(j2) + 1
+
+                 ! Canonical owner: smallest fragment index present in
+                 ! BOTH itemp's and jtemp's covering-fragment lists.
+                 ! BasisFragList is sorted ascending (BuildBasisFragMap
+                 ! appends it in a do itt=1,np loop), so the first
+                 ! common entry found while scanning itemp's list in
+                 ! order is it.
+                 owner = 0
+                 do ii=1,BasisFragCount(itemp)
+                    do jj=1,BasisFragCount(jtemp)
+                       if (BasisFragList(itemp,ii) == BasisFragList(jtemp,jj)) then
+                          owner = BasisFragList(itemp,ii)
+                          exit
+                       endif
+                    enddo
+                    if (owner /= 0) exit
+                 enddo
+
+                 if (owner == i) then
+                    ovalue = compactO(base + (lj-1)*nb + li)
+                    e2eCompact = e2eCompact + quick_qm_struct%dense(itemp,jtemp) * ovalue
+                 endif
+              enddo
+              kstart2=kstart2+quick_basis%last_basis_function(j2)-quick_basis%first_basis_function(j2)+1
+           enddo
+        enddo
+        kstart1=kstart1+quick_basis%last_basis_function(j)-quick_basis%first_basis_function(j)+1
+     enddo
+  enddo
+  e2eCompact = 0.5d0 * e2eCompact
+
+  if (dcLocalSkipOne) then
+     e2eDenseRef = 0.5d0 * sum(quick_qm_struct%dense(1:nbasis,1:nbasis) * &
+         (quick_qm_struct%o(1:nbasis,1:nbasis) - tempOneE(1:nbasis,1:nbasis)))
+     deallocate(tempOneE)
+  else
+     e2eDenseRef = 0.5d0 * sum(quick_qm_struct%dense(1:nbasis,1:nbasis) * &
+         (quick_qm_struct%o(1:nbasis,1:nbasis) - quick_qm_struct%oneElecO(1:nbasis,1:nbasis)))
+  endif
+
+  write(iOutFile,'(" DCLOCALENERGY CHECK (two-electron energy, canonical-owner vs dense): &
+     &compact=",f20.12," dense_ref=",f20.12," diff=",es12.4)') &
+     e2eCompact, e2eDenseRef, e2eCompact - e2eDenseRef
+  call flush(iOutFile)
+
+end subroutine CheckLocalEnergyStage1
+
+!-----------------------------------------------------------------
+! Cross-cycle compact-oSave diagnostic (ideas/quick_dnc_100k_audit
+! §18.7/§18.8, Option A continued): §18.7 found that the GatherCompactO
+! round trip is also load-bearing for oSave/deltaO's cycle-to-cycle
+! baseline, since oSave caches a dense %o snapshot as the thing the
+! next deltaO cycle restores and adds its own delta onto. This checks
+! whether an entirely COMPACT equivalent -- a saved copy of the compact
+! buffer itself, SET from compactO on a full-rebuild cycle and ADDed to
+! (element-wise, in compact space, no cross-fragment bookkeeping) on a
+! deltaO cycle -- tracks the real, validated dense %o across MANY
+! cycles, including the deltaO transition itself (neither
+! CheckLocalFockStage1/2 nor CheckLocalEnergyStage1 ever exercised
+! deltaO=true, which is exactly the gap that broke both stage-1
+! production attempts in §18.6/§18.7).
+!
+! Deliberately read-only and self-contained: diagCompactOSave is a
+! SAVE'd local, entirely separate from any production state (including
+! the real oSave), so this has zero chance of perturbing the SCF even
+! if the hypothesis here turns out wrong. Tested WITHOUT CFMM (no
+! far-field term) so %o at this call site, right after the real
+! GatherCompactO fold, is exactly Hcore + G_2e,complete -- the full
+! target value, not a partial one -- making this the cleanest possible
+! test of the compact carry-forward scheme in isolation.
+!-----------------------------------------------------------------
+subroutine CheckCompactOSaveStage1(compactO, fragOffsetArr, deltaO)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_method_module, only: quick_method
+  use quick_files_module, only: iOutFile
+  implicit none
+
+  double precision, intent(in) :: compactO(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+  logical, intent(in) :: deltaO
+
+  double precision, allocatable, save :: diagCompactOSave(:)
+  logical, save :: firstCall = .true.
+  integer :: itt, nb, base, jxiao, jtemp2, jxiao2, j, j2, itemp, kstart1, kstart2, li, lj
+  double precision, allocatable :: oRecon(:,:), tempOneE(:,:)
+  double precision :: dmax, drms
+  integer :: ndiff
+  logical :: dcLocalSkipOne
+
+  if (firstCall) then
+     allocate(diagCompactOSave(fragOffsetArr(np)))
+     diagCompactOSave = 0.0d0
+     firstCall = .false.
+  endif
+
+  if (deltaO) then
+     diagCompactOSave(1:fragOffsetArr(np)) = diagCompactOSave(1:fragOffsetArr(np)) + &
+         compactO(1:fragOffsetArr(np))
+  else
+     diagCompactOSave(1:fragOffsetArr(np)) = compactO(1:fragOffsetArr(np))
+  endif
+
+  dcLocalSkipOne = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+      .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+      .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+      .not.quick_method%sadmo .and. &
+      .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+      .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+  allocate(oRecon(nbasis,nbasis))
+  oRecon = 0.0d0
+  if (dcLocalSkipOne) then
+     allocate(tempOneE(nbasis,nbasis))
+     call BuildLocalOneElecDense(tempOneE)
+  endif
+
+  do itt = 1, np
+     nb = nBasisDC(itt)
+     base = fragOffsetArr(itt-1)
+     kstart1 = 0
+     do jxiao = 1, dcsubn(itt)
+        j = dcsub(itt,jxiao)
+        do itemp = quick_basis%first_basis_function(j), quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2 = 0
+           do jxiao2 = 1, dcsubn(itt)
+              j2 = dcsub(itt,jxiao2)
+              do jtemp2 = quick_basis%first_basis_function(j2), quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp2 - quick_basis%first_basis_function(j2) + 1
+                 if (dcLocalSkipOne) then
+                    oRecon(itemp,jtemp2) = tempOneE(itemp,jtemp2) + diagCompactOSave(base+(lj-1)*nb+li)
+                 else
+                    oRecon(itemp,jtemp2) = quick_qm_struct%oneElecO(itemp,jtemp2) + diagCompactOSave(base+(lj-1)*nb+li)
+                 endif
+              enddo
+              kstart2 = kstart2 + quick_basis%last_basis_function(j2) - &
+                                   quick_basis%first_basis_function(j2) + 1
+           enddo
+        enddo
+        kstart1 = kstart1 + quick_basis%last_basis_function(j) - &
+                             quick_basis%first_basis_function(j) + 1
+     enddo
+  enddo
+  if (dcLocalSkipOne) deallocate(tempOneE)
+
+  dmax = 0.0d0
+  drms = 0.0d0
+  ndiff = 0
+  do itt = 1, np
+     kstart1 = 0
+     do jxiao = 1, dcsubn(itt)
+        j = dcsub(itt,jxiao)
+        do itemp = quick_basis%first_basis_function(j), quick_basis%last_basis_function(j)
+           kstart2 = 0
+           do jxiao2 = 1, dcsubn(itt)
+              j2 = dcsub(itt,jxiao2)
+              do jtemp2 = quick_basis%first_basis_function(j2), quick_basis%last_basis_function(j2)
+                 dmax = max(dmax, abs(oRecon(itemp,jtemp2) - quick_qm_struct%o(itemp,jtemp2)))
+                 drms = drms + (oRecon(itemp,jtemp2) - quick_qm_struct%o(itemp,jtemp2))**2
+                 ndiff = ndiff + 1
+              enddo
+           enddo
+        enddo
+     enddo
+  enddo
+  if (ndiff > 0) drms = sqrt(drms / dble(ndiff))
+  deallocate(oRecon)
+
+  write(iOutFile,'(" DCLOCALCOMPACTOSAVE CHECK (compact carry-forward vs real dense %o, deltaO=",l1, &
+     &"): max|diff| = ",es10.3,", rms = ",es10.3," over ",i0," local pairs")') &
+     deltaO, dmax, drms, ndiff
+  call flush(iOutFile)
+
+end subroutine CheckCompactOSaveStage1
+
+!-----------------------------------------------------------------
+! Production two-electron energy trace for the stage-1 cutover
+! (ideas/quick_dnc_100k_audit §18.7/§18.8, Option A continued): adds
+! the 0.5*sum(P*G2e) term directly to quick_qm_struct%Eel via the
+! canonical-owner sum (smallest-indexed fragment covering both basis
+! functions of a pair), reading from the CARRIED-FORWARD compact
+! buffer (compactOSave argument -- pass GPUCompactOSaveBuf, never the
+! raw per-cycle GPUCompactOBuf, which is only this cycle's own delta
+! on a deltaO cycle, not the complete operator). Same canonical-owner
+! logic as CheckLocalEnergyStage1, which validated the scheme itself
+! read-only; this is its production counterpart, called only when
+! GPUUseCompactODirect is active (dnc_scf_operator.f90, right after
+! getCshellEriEnergy).
+!-----------------------------------------------------------------
+subroutine AddTwoElecEnergyFromCompact(compactOSave, fragOffsetArr)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC, BasisFragList, BasisFragCount
+  use quick_basis_module, only: quick_basis
+  use quick_calculated_module, only: quick_qm_struct
+  implicit none
+
+  double precision, intent(in) :: compactOSave(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+
+  integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp, li, lj, nb, base
+  integer :: owner, ii, jj
+  double precision :: e2eCompact, ovalue
+
+  e2eCompact = 0.0d0
+  do i=1,np
+     nb = nBasisDC(i)
+     base = fragOffsetArr(i-1)
+     kstart1=0
+     do jxiao=1,dcsubn(i)
+        j=dcsub(i,jxiao)
+        do itemp=quick_basis%first_basis_function(j),quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2=0
+           do jxiao2=1,dcsubn(i)
+              j2=dcsub(i,jxiao2)
+              do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp - quick_basis%first_basis_function(j2) + 1
+
+                 ! Canonical owner: smallest fragment index present in
+                 ! BOTH itemp's and jtemp's covering-fragment lists (see
+                 ! CheckLocalEnergyStage1's own comment on why the first
+                 ! common entry found is it).
+                 owner = 0
+                 do ii=1,BasisFragCount(itemp)
+                    do jj=1,BasisFragCount(jtemp)
+                       if (BasisFragList(itemp,ii) == BasisFragList(jtemp,jj)) then
+                          owner = BasisFragList(itemp,ii)
+                          exit
+                       endif
+                    enddo
+                    if (owner /= 0) exit
+                 enddo
+
+                 if (owner == i) then
+                    ovalue = compactOSave(base + (lj-1)*nb + li)
+                    e2eCompact = e2eCompact + quick_qm_struct%dense(itemp,jtemp) * ovalue
+                 endif
+              enddo
+              kstart2=kstart2+quick_basis%last_basis_function(j2)-quick_basis%first_basis_function(j2)+1
+           enddo
+        enddo
+        kstart1=kstart1+quick_basis%last_basis_function(j)-quick_basis%first_basis_function(j)+1
+     enddo
+  enddo
+  e2eCompact = 0.5d0 * e2eCompact
+
+  quick_qm_struct%Eel = quick_qm_struct%Eel + e2eCompact
+
+end subroutine AddTwoElecEnergyFromCompact
+
+!-----------------------------------------------------------------
+! Production Odcsub extraction for the stage-1 cutover (ideas/
+! quick_dnc_100k_audit §18.7/§18.8, Option A continued): per-fragment
+! local Fock block, built directly from the CARRIED-FORWARD compact
+! buffer (compactOSave argument -- pass GPUCompactOSaveBuf, never the
+! raw per-cycle GPUCompactOBuf, for the same reason as
+! AddTwoElecEnergyFromCompact above) plus Hcore, instead of reading
+! dense %o the way Odivided (inidivcon.f90) does. Same indexing
+! convention as GatherCompactO/Odivided (flattened column-major offset
+! base+(lj-1)*nb+li). Called only when GPUUseCompactODirect is active
+! (dnc_scf.f90, in place of the ordinary call Odivided).
+!-----------------------------------------------------------------
+subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
+  use quick_divcon_module, only: np, dcsubn, dcsub, ODCSub, nBasisDC
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_method_module, only: quick_method
+  implicit none
+
+  double precision, intent(in) :: compactOSave(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+
+  integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp, li, lj, nb, base, ifrag
+  double precision, allocatable :: tempOneE(:,:)
+  logical :: dcLocalSkipOne
+
+  ! quick_qm_struct%oneElecO is not allocated once DCLOCAL phase 3 is
+  ! live (quick_calculated_module.f90) -- mirror CheckLocalEnergyStage1's
+  ! own handling rather than read it directly.
+  dcLocalSkipOne = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+      .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+      .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+      .not.quick_method%sadmo .and. &
+      .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+      .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+  if (dcLocalSkipOne) then
+     allocate(tempOneE(nbasis,nbasis))
+     call BuildLocalOneElecDense(tempOneE)
+  endif
+
+  do i=1,np
+     ifrag=i
+     nb = nBasisDC(i)
+     base = fragOffsetArr(i-1)
+     kstart1=0
+     do jxiao=1,dcsubn(i)
+        j=dcsub(i,jxiao)
+        do itemp=quick_basis%first_basis_function(j),quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2=0
+           do jxiao2=1,dcsubn(i)
+              j2=dcsub(i,jxiao2)
+              do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp - quick_basis%first_basis_function(j2) + 1
+                 if (dcLocalSkipOne) then
+                    Odcsub(li,lj,ifrag) = compactOSave(base+(lj-1)*nb+li) + tempOneE(itemp,jtemp)
+                 else
+                    Odcsub(li,lj,ifrag) = compactOSave(base+(lj-1)*nb+li) + quick_qm_struct%oneElecO(itemp,jtemp)
+                 endif
+              enddo
+              kstart2=kstart2+quick_basis%last_basis_function(j2)-quick_basis%first_basis_function(j2)+1
+           enddo
+        enddo
+        kstart1=kstart1+quick_basis%last_basis_function(j)-quick_basis%first_basis_function(j)+1
+     enddo
+  enddo
+  if (dcLocalSkipOne) deallocate(tempOneE)
+
+end subroutine OdcsubFromCompact
+
+!-----------------------------------------------------------------
 ! DCLOCALH1E diagnostic, Stage 1 of the Track B.2 plan (see
 ! ideas/quick_dnc_100k_audit's Track B.2 section): oneElecO (H_core) is
 ! cached once per job as a dense nbasis x nbasis array (get1e.f90) and
@@ -2653,3 +3494,205 @@ subroutine CheckLocalH1EStage1
   deallocate(covered)
 
 end subroutine CheckLocalH1EStage1
+
+!-----------------------------------------------------------------
+! Phase 6 (ideas/quick_dnc_100k_audit §18.2/§18.4 stage 2, "compact P"):
+! diagnostic only, zero production behavior change. quick_qm_struct%dense
+! is still the real production target -- this checks whether it COULD be
+! replaced by a compact per-fragment read without changing any value,
+! answering the open question BuildBasisFragMap's own gate comment left
+! unresolved ("P/dense is NOT compacted (Coulomb terms read cross-fragment
+! density pairs)"): can an ARBITRARY (row,col) density element -- not just
+! one local to a single fragment's own block, which is what a Coulomb
+! term's cross-fragment density read actually needs -- be reconstructed
+! purely from BasisFragList's existing per-basis-index reverse lookup
+! (built for O, reused here unchanged) plus the new BasisFragBuffer1
+! classification, with no per-pair DCSub/DCLogic re-derivation at all --
+! the same shape of lookup a GPU kernel macro would need?
+!
+! DCLogic(itt,jtt,jtt2) is 1 (excluded from the real assembly scatter,
+! dnc_scf.f90's fermiSCF) exactly when BOTH jtt and jtt2 are in fragment
+! itt's DCBuffer1 list (confirmed by reading DCLogic's own construction,
+! this file's dcoverlap/dclogic build block, before writing this) --
+! i.e. BasisFragList's plain "both atoms somewhere in fragment itt"
+! membership is NOT enough on its own; a common fragment whose shared
+! coverage is buffer-buffer must still be excluded. BasisFragBuffer1
+! carries exactly that per-occurrence bit.
+!
+! Step 1, build: a compact buffer with the IDENTICAL flat layout
+! convention as compactO (base+(lj-1)*nb+li, fragOffsetArr-indexed),
+! populated directly from the already-live, already-correct PDCSub
+! (confirmed: PDCSub's own (I,J) indexing is the same Kstart-based
+! concatenation of dcsub(itt,:) atom blocks that BasisFragLocalIdx uses,
+! by direct comparison of their construction loops -- fermiSCF's own
+! Pdcsub-to-dense scatter, dnc_scf.f90, uses that identical Kstart
+! bookkeeping) -- storing RAW, unweighted density values, exactly like
+! oCompact stores raw O values and leaves weighting to read time.
+!
+! Step 2, gather: for every GLOBAL (row,col) pair -- no restriction to
+! any one fragment's own local block -- sum over every fragment common to
+! both row's and col's BasisFragList entries, excluding any fragment
+! whose shared coverage is buffer-buffer, weighted by invdcoverlap exactly
+! as the real assembly does. Diffs the result against the real
+! quick_qm_struct%dense.
+!
+! Serial/non-MPI only for now (loops do itt=1,np / row,col=1,nbasis
+! directly): an MPI rank only owns its own fragments' share of %dense
+! before fermiSCF's own MPI_ALLREDUCE, which this is called after, so a
+! per-rank partial-sum version of this check is not yet done -- matching
+! how every DCLOCAL diagnostic in this project has been proven serial
+! first. O(nbasis^2 * BasisFragMaxOverlap^2): acceptable for a one-off
+! per-cycle check since BasisFragMaxOverlap is bounded by local fragment
+! overlap, not by np (see BuildBasisFragMap's own comment). Read-only:
+! writes to local diagnostic arrays only, never to quick_qm_struct%dense
+! or PDCSub.
+!-----------------------------------------------------------------
+!-----------------------------------------------------------------
+! Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+! §18.12/§18.17): fills buf with this cycle's PDCSub values at the same
+! compact per-fragment-block flat offsets GPUFragOffset/fragOffsetArr
+! already uses for compact-O (identical loop shape to
+! CheckCompactDenseStage1's own "Build" step below, and to that
+! diagnostic's own validated formula -- kept as a separate, minimal
+! subroutine rather than refactored to share code with the diagnostic, so
+! this production path can't be affected by any future change to that
+! read-only check). Called every SCF cycle from dnc_scf_operator.f90, only
+! when GPUUseCompactDense is active (itself only ever true under
+! quick_method%dcLocal).
+!-----------------------------------------------------------------
+subroutine BuildCompactDenseBuf(buf, fragOffsetArr, deltaO)
+  ! deltaO: when true, builds from (PDCSub-PDCSubOld) instead of PDCSub
+  ! directly, mirroring quick_qm_struct%dense's own (dense-denseOld) delta
+  ! transform under the same flag (dnc_scf_operator.f90). Valid because the
+  ! reassembly below is linear in PDCSub -- see PDCSubOld's own declaration
+  ! comment, quick_divcon_module.f90.
+  use quick_divcon_module, only: np, dcsubn, dcsub, nbasisdc, PDCSub, PDCSubOld
+  use quick_basis_module, only: quick_basis
+  implicit none
+
+  integer, intent(in) :: fragOffsetArr(0:np)
+  double precision, intent(out) :: buf(fragOffsetArr(np))
+  logical, intent(in) :: deltaO
+
+  integer :: itt, jtt, jtt2, iblockatom, jblockatom, itemp, jtemp, kstart1, kstart2, &
+             li, lj, nb, base
+
+  do itt=1,np
+     nb = nbasisdc(itt)
+     base = fragOffsetArr(itt-1)
+     kstart1=0
+     do jtt=1,dcsubn(itt)
+        iblockatom=dcsub(itt,jtt)
+        do itemp=quick_basis%first_basis_function(iblockatom),quick_basis%last_basis_function(iblockatom)
+           li = kstart1+itemp-quick_basis%first_basis_function(iblockatom)+1
+           kstart2=0
+           do jtt2=1,dcsubn(itt)
+              jblockatom=dcsub(itt,jtt2)
+              do jtemp=quick_basis%first_basis_function(jblockatom),quick_basis%last_basis_function(jblockatom)
+                 lj = kstart2+jtemp-quick_basis%first_basis_function(jblockatom)+1
+                 if (deltaO) then
+                    buf(base+(lj-1)*nb+li) = PDCSub(li,lj,itt) - PDCSubOld(li,lj,itt)
+                 else
+                    buf(base+(lj-1)*nb+li) = PDCSub(li,lj,itt)
+                 endif
+              enddo
+              kstart2=kstart2+quick_basis%last_basis_function(jblockatom)-quick_basis%first_basis_function(jblockatom)+1
+           enddo
+        enddo
+        kstart1=kstart1+quick_basis%last_basis_function(iblockatom)-quick_basis%first_basis_function(iblockatom)+1
+     enddo
+  enddo
+end subroutine BuildCompactDenseBuf
+
+subroutine CheckCompactDenseStage1(fragOffsetArr)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nbasisdc, PDCSub, invdcoverlap, &
+      BasisFragList, BasisFragLocalIdx, BasisFragCount, BasisFragBuffer1
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_files_module, only: iOutFile
+  implicit none
+
+  integer, intent(in) :: fragOffsetArr(0:np)
+
+  double precision, allocatable :: compactDenseBuf(:), denseRecon(:,:)
+  integer :: itt, jtt, jtt2, iblockatom, jblockatom, itemp, jtemp, kstart1, kstart2, &
+             li, lj, nb, base, row, col, k1, k2, frag
+  double precision :: maxdiff, rmsdiff, diffval, w
+  integer(8) :: npairs
+  logical :: excluded
+
+  allocate(compactDenseBuf(fragOffsetArr(np)))
+  compactDenseBuf = 0.0d0
+
+  ! Build: identical loop shape to GatherCompactO's own flat-index
+  ! construction and to fermiSCF's Pdcsub-to-dense scatter, just storing
+  ! raw PDCSub values at the compactO-style flat offset instead of (or in
+  ! addition to) folding them, weighted, into %dense.
+  do itt=1,np
+     nb = nbasisdc(itt)
+     base = fragOffsetArr(itt-1)
+     kstart1=0
+     do jtt=1,dcsubn(itt)
+        iblockatom=dcsub(itt,jtt)
+        do itemp=quick_basis%first_basis_function(iblockatom),quick_basis%last_basis_function(iblockatom)
+           li = kstart1+itemp-quick_basis%first_basis_function(iblockatom)+1
+           kstart2=0
+           do jtt2=1,dcsubn(itt)
+              jblockatom=dcsub(itt,jtt2)
+              do jtemp=quick_basis%first_basis_function(jblockatom),quick_basis%last_basis_function(jblockatom)
+                 lj = kstart2+jtemp-quick_basis%first_basis_function(jblockatom)+1
+                 compactDenseBuf(base+(lj-1)*nb+li) = PDCSub(li,lj,itt)
+              enddo
+              kstart2=kstart2+quick_basis%last_basis_function(jblockatom)-quick_basis%first_basis_function(jblockatom)+1
+           enddo
+        enddo
+        kstart1=kstart1+quick_basis%last_basis_function(iblockatom)-quick_basis%first_basis_function(iblockatom)+1
+     enddo
+  enddo
+
+  ! Gather: pure per-basis-index reverse lookup, no dcsub/dclogic
+  ! re-derivation -- the read rule a GPU kernel macro would actually use.
+  allocate(denseRecon(nbasis,nbasis))
+  denseRecon = 0.0d0
+
+  do row=1,nbasis
+     do col=1,nbasis
+        do k1=1,BasisFragCount(row)
+           frag = BasisFragList(row,k1)
+           do k2=1,BasisFragCount(col)
+              if (BasisFragList(col,k2) == frag) then
+                 excluded = (BasisFragBuffer1(row,k1)==1 .and. BasisFragBuffer1(col,k2)==1)
+                 if (.not. excluded) then
+                    li = BasisFragLocalIdx(row,k1)
+                    lj = BasisFragLocalIdx(col,k2)
+                    nb = nbasisdc(frag)
+                    base = fragOffsetArr(frag-1)
+                    w = invdcoverlap(quick_basis%ncenter(row), quick_basis%ncenter(col))
+                    denseRecon(row,col) = denseRecon(row,col) + w * compactDenseBuf(base+(lj-1)*nb+li)
+                 endif
+              endif
+           enddo
+        enddo
+     enddo
+  enddo
+
+  maxdiff = 0.0d0
+  rmsdiff = 0.0d0
+  npairs = 0
+  do row=1,nbasis
+     do col=1,nbasis
+        diffval = abs(denseRecon(row,col) - quick_qm_struct%dense(row,col))
+        if (diffval > maxdiff) maxdiff = diffval
+        rmsdiff = rmsdiff + diffval*diffval
+        npairs = npairs + 1
+     enddo
+  enddo
+  rmsdiff = sqrt(rmsdiff/dble(npairs))
+
+  write(iOutFile,'(" DCLOCALDENSE CHECK (compact-P reconstruction vs dense, global pairs): &
+     &max|diff|=",es12.4,", rms=",es12.4," over ",i0," pairs")') maxdiff, rmsdiff, npairs
+  call flush(iOutFile)
+
+  deallocate(compactDenseBuf, denseRecon)
+
+end subroutine CheckCompactDenseStage1

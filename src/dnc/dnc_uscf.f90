@@ -1114,6 +1114,7 @@ subroutine fermiUSCF(efermi,jscf,fermi_ok)
    use quick_divcon_module, only: np, dcsubn, dcsub, nbasisdc, eValbDCSub, PBDCSub, PBDCSubtran, coBDCSubtran, coBDCSub, &
                                    DCLogic, invDCOverlap
    use quick_basis_module, only: quick_basis, nbasis
+   use quick_method_module, only: quick_method
    use quick_molspec_module, only: quick_molspec
    use quick_calculated_module, only: quick_qm_struct
    use quick_files_module, only: iOutFile
@@ -1132,6 +1133,13 @@ subroutine fermiUSCF(efermi,jscf,fermi_ok)
                         temp1, temp2, tempk
    integer :: i, ii, iblockatom, imax, imin, itemp, itt, j, jblockatom, jj, &
               jtemp, jtt, jtt2, k, kstart1, kstart2, maxit, niter
+
+   ! Phase 6 piece 1 (ideas/quick_dnc_100k_audit §18.12): sparse invDCOverlap
+   ! lookup, in place of the dense invdcoverlap(Iblockatom,Jblockatom) read
+   ! below, gated behind quick_method%dcLocal alone (DCLOCAL/DCLOCALFOCK
+   ! consolidated to one keyword, 2026-12-18).
+   double precision :: wInvOv
+   double precision, external :: SparseInvDCOverlapLookup
 
    ! Boltzmann constant in eV/Kelvin:
    boltz = 8.617335408d0*0.00001d0/27.2116d0
@@ -1245,9 +1253,14 @@ subroutine fermiUSCF(efermi,jscf,fermi_ok)
                do jtt2=1,dcsubn(itt)
                   Jblockatom=dcsub(itt,jtt2)
                   if(dclogic(itt,jtt,jtt2).eq.0)then
+                     if (quick_method%dcLocal) then
+                        wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
+                     else
+                        wInvOv = invdcoverlap(Iblockatom,Jblockatom)
+                     endif
                      do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                         quick_qm_struct%denseb(itemp,jtemp)= quick_qm_struct%denseb(itemp,jtemp)+ &
-                              invdcoverlap(Iblockatom,Jblockatom)* &
+                              wInvOv* &
                               PBdcsub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
                               Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1,itt)
                      enddo

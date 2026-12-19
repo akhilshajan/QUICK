@@ -578,6 +578,7 @@ extern "C" void gpu_setup_(int* natom, int* nbasis, int* nElec, int* imult, int*
     gpu->gpu_calculated->o = NULL;
     gpu->gpu_calculated->ob = NULL;
     gpu->gpu_calculated->oCompact = NULL;
+    gpu->gpu_calculated->denseCompact = NULL;
     gpu->gpu_calculated->dense = NULL;
     gpu->gpu_calculated->denseb = NULL;
 #if defined(USE_LEGACY_ATOMICS)
@@ -658,6 +659,17 @@ extern "C" void gpu_setup_(int* natom, int* nbasis, int* nElec, int* imult, int*
                                          // set by gpu_upload_fragmap_
     gpu->gpu_sim.oCompact = NULL;
     gpu->gpu_sim.fragBasisCount = NULL;
+    gpu->gpu_cutoff->fragBasisBuffer1 = NULL;
+    gpu->gpu_cutoff->dcOverlapOffset = NULL;
+    gpu->gpu_cutoff->dcOverlapNeighbor = NULL;
+    gpu->gpu_cutoff->dcOverlapWeight = NULL;
+    gpu->gpu_sim.use_compact_dense = false; // only true under quick_method%dcLocal;
+                                             // set by gpu_upload_compact_dense_map_
+    gpu->gpu_sim.denseCompact = NULL;
+    gpu->gpu_sim.fragBasisBuffer1 = NULL;
+    gpu->gpu_sim.dcOverlapOffset = NULL;
+    gpu->gpu_sim.dcOverlapNeighbor = NULL;
+    gpu->gpu_sim.dcOverlapWeight = NULL;
     gpu->gpu_sim.fragBasisList = NULL;
     gpu->gpu_sim.fragBasisLocalIdx = NULL;
     gpu->gpu_sim.fragOffset = NULL;
@@ -1699,6 +1711,106 @@ extern "C" void gpu_upload_fragmap_(int* p_nbasis, int* p_np, int* p_maxOverlap,
 
 
 //-----------------------------------------------
+//  Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+//  §18.12/§18.17). Called once per geometry, immediately after
+//  gpu_upload_fragmap_, ONLY under quick_method%dcLocal (inidivcon.f90's own
+//  call site gates this explicitly) -- without DCLOCAL this function is
+//  simply never called, use_compact_dense stays at its gpu_setup_ default
+//  of false, and FOCK_COMPACT_READ_DENSE (gpu_get2e_subs.h) always takes
+//  the original dense devSim.dense read.
+//
+//  Reuses fragBasisList/fragBasisLocalIdx/fragOffset/fragNbasis uploaded by
+//  the preceding gpu_upload_fragmap_ call -- compactDense's per-fragment
+//  compact layout is identical to compact-O's (see quick_divcon_module.f90
+//  §18.13: O and P share one compact mechanism, just a different
+//  reassembly rule), so this only uploads what's new: the buffer1
+//  exclusion flags and the sparse invDCOverlap weights the read-side
+//  reassembly needs that the write-side (FOCK_ATOMIC_ADD_O) never did.
+//
+//  dcOverlapOffset/Neighbor/Weight mirror the CSR convention already
+//  established on the host (DCOverlapOffset/Neighbor/Weight,
+//  quick_divcon_module.f90): dcOverlapOffset has natomt+1 entries, 0-based
+//  prefix sums; atom i's (0-based) neighbors are
+//  dcOverlapNeighbor[dcOverlapOffset[i] : dcOverlapOffset[i+1]] with
+//  weights in dcOverlapWeight at the same positions.
+//-----------------------------------------------
+extern "C" void gpu_upload_compact_dense_map_(int* p_natomt, int* p_nnz,
+        int* dcOverlapOffset, int* dcOverlapNeighbor, QUICKDouble* dcOverlapWeight,
+        int* fragBasisBuffer1)
+{
+    PRINTDEBUG("BEGIN TO UPLOAD COMPACT DENSE MAP");
+
+    if (!gpu->gpu_sim.use_compact_o) {
+        // compactDense's read macro reuses compact-O's fragment map
+        // verbatim -- without it (e.g. USE_LEGACY_ATOMICS/OSHELL builds,
+        // or QUICK_COMPACT_O=0), there is nothing to reuse.
+        fprintf(stderr, "[DEBUG] gpu_upload_compact_dense_map_: use_compact_o is false -- "
+                "compactDense has nothing to build on, falling back to dense P\n");
+        fflush(stderr);
+        gpu->gpu_sim.use_compact_dense = false;
+        return;
+    }
+
+#if defined(OSHELL)
+    // FOCK_COMPACT_READ_DENSE only patches the closed-shell density reads
+    // in gpu_get2e_subs.h so far -- open-shell would need a second compact
+    // buffer/read for denseb, not yet built or validated. Stay on dense P.
+    fprintf(stderr, "[DEBUG] gpu_upload_compact_dense_map_: compactDense unsupported on "
+            "open-shell builds -- falling back to dense P\n");
+    fflush(stderr);
+    gpu->gpu_sim.use_compact_dense = false;
+    return;
+#else
+    int natomt = *p_natomt;
+    int nnz = *p_nnz;
+    int nbasis = gpu->nbasis; // unchanged from the preceding gpu_upload_fragmap_ call
+
+    fprintf(stderr, "[DEBUG] gpu_upload_compact_dense_map_: natomt=%d, nnz=%d, "
+            "sparse invDCOverlap ~%.3f MB vs dense natomt^2 ~%.3f GB\n",
+            natomt, nnz,
+            (double) (2*nnz*sizeof(int) + nnz*sizeof(QUICKDouble) + (natomt+1)*sizeof(int)) / (1024.0*1024.0),
+            (double) natomt * (double) natomt * sizeof(QUICKDouble) / (1024.0*1024.0*1024.0));
+    fflush(stderr);
+
+    gpu->gpu_cutoff->fragBasisBuffer1 = new gpu_buffer_type<int>(fragBasisBuffer1, nbasis, gpu->gpu_sim.fragMaxOverlap);
+    gpu->gpu_cutoff->fragBasisBuffer1->Upload();
+    gpu->gpu_sim.fragBasisBuffer1 = gpu->gpu_cutoff->fragBasisBuffer1->_devData;
+
+    gpu->gpu_cutoff->dcOverlapOffset = new gpu_buffer_type<int>(dcOverlapOffset, natomt + 1);
+    gpu->gpu_cutoff->dcOverlapOffset->Upload();
+    gpu->gpu_sim.dcOverlapOffset = gpu->gpu_cutoff->dcOverlapOffset->_devData;
+
+    gpu->gpu_cutoff->dcOverlapNeighbor = new gpu_buffer_type<int>(dcOverlapNeighbor, nnz);
+    gpu->gpu_cutoff->dcOverlapNeighbor->Upload();
+    gpu->gpu_sim.dcOverlapNeighbor = gpu->gpu_cutoff->dcOverlapNeighbor->_devData;
+
+    gpu->gpu_cutoff->dcOverlapWeight = new gpu_buffer_type<QUICKDouble>(dcOverlapWeight, nnz);
+    gpu->gpu_cutoff->dcOverlapWeight->Upload();
+    gpu->gpu_sim.dcOverlapWeight = gpu->gpu_cutoff->dcOverlapWeight->_devData;
+
+    gpu->gpu_sim.use_compact_dense = true;
+
+    fprintf(stderr, "[DEBUG] gpu_upload_compact_dense_map_: done, use_compact_dense=true\n"); fflush(stderr);
+#endif
+
+    PRINTDEBUG("COMPLETE UPLOADING COMPACT DENSE MAP");
+}
+
+
+//-----------------------------------------------
+//  Report whether compactDense ended up active after the most recent
+//  gpu_upload_compact_dense_map_ call (mirrors gpu_get_use_compact_o_'s own
+//  role). inidivcon.f90 calls this once per geometry to decide whether
+//  dnc_scf_operator.f90 should build+upload GPUCompactDenseBuf every SCF
+//  cycle, or rely on the ordinary dense-P path instead.
+//-----------------------------------------------
+extern "C" void gpu_get_use_compact_dense_(bool* flag)
+{
+    *flag = gpu->gpu_sim.use_compact_dense;
+}
+
+
+//-----------------------------------------------
 //  Copy the compact per-fragment-block O buffer's already-downloaded host
 //  data (gpu_get_cshell_eri_ calls oCompact->Download() before returning)
 //  out to a Fortran array of length gpu->gpu_sim.fragOCompactSize. Only
@@ -2048,6 +2160,21 @@ extern "C" void gpu_upload_calculated_(QUICKDouble* o, QUICKDouble* co, QUICKDou
 #endif
     }
 
+    // Phase 6 Stage B attempted and REVERTED (ideas/quick_dnc_100k_audit
+    // §18.19, 2026-12-18): tried skipping/freeing this dense P upload
+    // whenever gpu->gpu_sim.use_compact_dense is true at call time (set
+    // authoritatively for this cycle by gpu_upload_compact_dense_, called
+    // just before this function from dnc_scf_operator.f90), to turn
+    // Stage A's proven-safe read choice into an actual GPU memory
+    // reduction. Crashed reproducibly inside cudaFree the first time any
+    // buffer actually got freed mid-run (previously nothing was ever
+    // freed until job teardown) -- compute-sanitizer (memcheck, 0 device
+    // errors) and an ASan host-heap-corruption build (0 errors, symbolized
+    // backtrace pinned exactly to that free call) both came back clean,
+    // and an explicit gpuDeviceSynchronize() before the free (testing an
+    // async-race theory) didn't help either. Root cause unresolved;
+    // reverted to always uploading dense P unconditionally -- see §18.19
+    // for the full diagnostic trail if this gets revisited.
     COMPACT_O_TRACE("gpu_upload_calculated_: about to allocate dense P");
     gpu->gpu_calculated->dense = new gpu_buffer_type<QUICKDouble>(dense, gpu->nbasis, gpu->nbasis);
     gpu->gpu_calculated->dense->Upload();
@@ -2061,6 +2188,64 @@ extern "C" void gpu_upload_calculated_(QUICKDouble* o, QUICKDouble* co, QUICKDou
 #endif
 
     PRINTDEBUG("COMPLETE UPLOADING O MATRIX");
+}
+
+
+//-----------------------------------------------
+//  Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+//  §18.12/§18.17). Called every SCF cycle from dnc_scf_operator.f90, right
+//  after gpu_upload_calculated, ONLY when GPUUseCompactDense is active --
+//  i.e. only ever called at all under quick_method%dcLocal. Uploads this
+//  cycle's compact density (GPUCompactDenseBuf, built from PDCSub by
+//  BuildCompactDenseBuf) so FOCK_COMPACT_READ_DENSE can read it in place of
+//  devSim.dense.
+//
+//  Stage A (this implementation): dense P is STILL uploaded unconditionally
+//  by gpu_upload_calculated_ above every cycle -- this function adds the
+//  compact buffer alongside it rather than replacing it, so the kernel's
+//  read choice (devSim.use_compact_dense) can be validated against the
+//  existing dense path before the dense P upload itself is skipped (a
+//  follow-up step, once this is diagnostic-validated on real HPC runs).
+//
+//  p_valid reflects PDCSubValid (quick_divcon_module.f90): false only on a
+//  fresh geometry's very first SCF cycle, before fermiSCF has ever run, so
+//  PDCSub (and therefore denseCompact) would still be all-zero rather than
+//  the real initial-guess density that dense P correctly holds. On that one
+//  cycle this temporarily clears use_compact_dense so the kernel falls back
+//  to the correct dense read instead of silently building the operator from
+//  a zero density; every later cycle re-confirms it true once real data is
+//  uploaded. The once-per-geometry use_compact_dense=true set by
+//  gpu_upload_compact_dense_map_ only ever establishes capability -- this
+//  function is the one authoritative per-cycle source of truth the kernel
+//  actually reads.
+//-----------------------------------------------
+extern "C" void gpu_upload_compact_dense_(QUICKDouble* denseCompact, bool* p_valid)
+{
+    PRINTDEBUG("BEGIN TO UPLOAD COMPACT DENSE");
+
+    if (!*p_valid) {
+        fprintf(stderr, "[DEBUG] gpu_upload_compact_dense_: PDCSub not valid yet this geometry "
+                "(first SCF cycle) -- falling back to dense P read, just this cycle\n");
+        fflush(stderr);
+        gpu->gpu_sim.use_compact_dense = false;
+        return;
+    }
+
+    int totalCompact = gpu->gpu_sim.fragOCompactSize;
+
+    // Freed here rather than via a separate Fortran-called release
+    // function (unlike oCompact, which is a write target downloaded once
+    // per cycle then released -- this one is just re-uploaded fresh each
+    // cycle, so freeing any previous cycle's allocation right before
+    // replacing it is simpler and self-contained).
+    SAFE_DELETE(gpu->gpu_calculated->denseCompact);
+
+    gpu->gpu_calculated->denseCompact = new gpu_buffer_type<QUICKDouble>(denseCompact, totalCompact);
+    gpu->gpu_calculated->denseCompact->Upload();
+    gpu->gpu_sim.denseCompact = gpu->gpu_calculated->denseCompact->_devData;
+    gpu->gpu_sim.use_compact_dense = true;
+
+    PRINTDEBUG("COMPLETE UPLOADING COMPACT DENSE");
 }
 
 
@@ -3306,6 +3491,12 @@ extern "C" void gpu_cleanup_()
     SAFE_DELETE(gpu->gpu_cutoff->fragNbasis);
     SAFE_DELETE(gpu->gpu_calculated->oCompact);
     gpu->gpu_sim.use_compact_o = false;
+    SAFE_DELETE(gpu->gpu_cutoff->fragBasisBuffer1);
+    SAFE_DELETE(gpu->gpu_cutoff->dcOverlapOffset);
+    SAFE_DELETE(gpu->gpu_cutoff->dcOverlapNeighbor);
+    SAFE_DELETE(gpu->gpu_cutoff->dcOverlapWeight);
+    SAFE_DELETE(gpu->gpu_calculated->denseCompact);
+    gpu->gpu_sim.use_compact_dense = false;
 
     SAFE_DELETE(gpu->allxyz);
     SAFE_DELETE(gpu->allchg);
@@ -3372,6 +3563,12 @@ extern "C" void gpu_cleanup_fragment_()
     SAFE_DELETE(gpu->gpu_cutoff->fragNbasis);
     SAFE_DELETE(gpu->gpu_calculated->oCompact);
     gpu->gpu_sim.use_compact_o = false;
+    SAFE_DELETE(gpu->gpu_cutoff->fragBasisBuffer1);
+    SAFE_DELETE(gpu->gpu_cutoff->dcOverlapOffset);
+    SAFE_DELETE(gpu->gpu_cutoff->dcOverlapNeighbor);
+    SAFE_DELETE(gpu->gpu_cutoff->dcOverlapWeight);
+    SAFE_DELETE(gpu->gpu_calculated->denseCompact);
+    gpu->gpu_sim.use_compact_dense = false;
 
     SAFE_DELETE(gpu->allxyz);
     SAFE_DELETE(gpu->allchg);

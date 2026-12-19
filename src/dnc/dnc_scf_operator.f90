@@ -25,9 +25,15 @@
      use quick_shellpair_module, only: quick_spl
      use quick_dnc_pattern_module, only: patP, patF, dnc_patterns_setup, dnc_pattern_find
      use quick_files_module, only: iOutFile
-#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
-     use quick_divcon_module, only: GPUUseCompactO, GPUCompactOBuf, GPUFragOffset
-#endif
+     ! Unconditional (not CUDA/HIP-only): GPUUseCompactODirect is read and
+     ! set at the top of this subroutine regardless of build type (always
+     ! false, and the GPU-only buffers never allocated, on a CPU-only
+     ! build -- see each variable's own declaration comment,
+     ! quick_divcon_module.f90).
+     use quick_divcon_module, only: GPUUseCompactO, GPUCompactOBuf, GPUFragOffset, &
+                                     GPUCompactOSaveBuf, GPUUseCompactODirect, np, &
+                                     GPUUseCompactDense, GPUCompactDenseBuf, PDCSubValid, &
+                                     PDCSub, PDCSubOld
 
 #if defined(MPIV)
      use quick_mpi_module, only: bMPI, master, quick_comm, quick_comm_rank, quick_comm_size, quick_mpi_error
@@ -40,7 +46,13 @@
   !   double precision oneElecO(nbasis,nbasis)
      logical :: deltaO
      logical :: cfmm_prod = .false.
+     ! Phase 6 kernel-read cutover ("compactDense"): whether this cycle's
+     ! GPUCompactDenseBuf is trustworthy to upload/use -- see its own
+     ! computation site below for why (PDCSub not yet built on cycle 1;
+     ! PDCSub doesn't participate in the deltaO delta transform).
+     logical :: compactDenseCycleValid
      integer(kind=8) :: cfmm_nq0 = 0
+     integer :: envStatCFMM
      integer II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2, I, J
      common /hrrstore/II,JJ,KK,LL,NBI1,NBI2,NBJ1,NBJ2,NBK1,NBK2,NBL1,NBL2
      double precision tst, te, tred
@@ -57,6 +69,52 @@
 
      quick_qm_struct%o = 0.0d0
      quick_qm_struct%Eel=0.0d0
+
+     ! Stage-1 cutover gate (ideas/quick_dnc_100k_audit §18.7/§18.8,
+     ! Option A continued): whether to use the compact carry-forward
+     ! (GPUCompactOSaveBuf) directly in place of the dense
+     ! GatherCompactO fold this cycle, bypassing dense %o's role as the
+     ! 2e-term carrier entirely (covers all three dense-%o dependencies
+     ! found this session: Odcsub extraction, the energy trace, and the
+     ! oSave baseline). Computed once here -- not re-derived separately
+     ! at each of the several call sites below and in dnc_scf.f90 -- and
+     ! stored in the shared module flag GPUUseCompactODirect, the same
+     ! single-flag pattern that fixed a gating-consistency bug earlier
+     ! this session. GPUUseCompactO itself is set once per geometry in
+     ! inidivcon.f90, so it is already valid here at the top of the
+     ! cycle. Restricted to CFMM off, HF (not DFT), and non-MPI -- the
+     ! only configuration validated so far (CheckCompactOSaveStage1, both
+     ! RESIDUEBASIS and ATOMBASIS, through the entire deltaO transition,
+     ! at machine precision, without CFMM); CFMM's own incremental
+     ! far-field dependency on deltaO is a separate, not-yet-addressed
+     ! piece (see the audit doc). CFMM can also switch on via the
+     ! QUICK_CFMM environment variable (dnc_cfmm_begin's own
+     ! compatibility fallback, independent of the keyword) -- checked
+     ! here too, since cfmm_prod itself isn't known until
+     ! dnc_cfmm_begin runs, deep inside the iteration, well after this
+     ! gate is needed at the top of the cycle.
+     !
+     ! Explicit DCLOCAL+DCLOCALFOCK opt-in (fixed 2026-12-17): every other
+     ! condition below (DivCon+densdiis+single-point+GPUUseCompactO+no
+     ! CFMM/DFT/MPI) is also true for an ordinary, already-production
+     ! DnC+DENSDIIS GPU job that never asked for this rewrite -- without
+     ! this line, THAT job would silently take the compact carry-forward
+     ! path too, validated so far only on the two Trp-cage jobs in
+     ! §18.8. Requiring both keywords here matches how Phase 1 (X) is
+     ! gated behind dcLocal (quick_method_module.f90) and keeps every
+     ! other qualifying job on the original, long-validated dense
+     ! GatherCompactO fold (the "else" branch below), unchanged.
+     call get_environment_variable('QUICK_CFMM', status=envStatCFMM)
+     GPUUseCompactODirect = quick_method%DivCon .and. quick_method%densdiis .and. &
+         quick_method%dcLocal .and. quick_method%dcLocalFock .and. &
+         .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+         .not.quick_method%grad .and. .not.quick_method%opt .and. &
+         .not.quick_method%freq .and. GPUUseCompactO .and. &
+         .not.quick_method%cfmm .and. .not.quick_method%dft .and. &
+         .not.(envStatCFMM == 0 .or. envStatCFMM == -1)
+#if defined(MPIV)
+     GPUUseCompactODirect = GPUUseCompactODirect .and. .not.bMPI
+#endif
 
   !-----------------------------------------------------------------
   !  Step 1. evaluate 1e integrals
@@ -87,7 +145,29 @@
            ! leave quick_qm_struct%o at the zero set above
         else
 #endif
-        if(quick_method%dft) then
+        if (GPUUseCompactODirect) then
+           ! Stage-1 cutover (ideas/quick_dnc_100k_audit §18.7/§18.8):
+           ! never let %o carry a prior cycle's 2e term at all -- Hcore
+           ! is constant across the whole SCF (fixed geometry), so just
+           ! reseed it directly every cycle instead of restoring a dense
+           ! oSave snapshot that, under this cutover, never actually
+           ! holds a complete two-electron Fock (GatherCompactO's fold
+           ! is skipped below; see GPUCompactOSaveBuf's own comment).
+           ! This satisfies get1e's own precondition for its
+           ! .not.deltaO branch (%o already correct on entry), so
+           ! get1e's deltaO=true branch -- which intentionally leaves %o
+           ! untouched -- is a no-op here, not a bug.
+           if (quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+               .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+               .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+               .not.quick_method%sadmo .and. &
+               .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+               .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata) then
+              call BuildLocalOneElecDense(quick_qm_struct%o)
+           else
+              quick_qm_struct%o(:,:) = quick_qm_struct%oneElecO(:,:)
+           endif
+        else if(quick_method%dft) then
           quick_qm_struct%o = quick_qm_struct%oSave-quick_qm_struct%oxc
         else
           quick_qm_struct%o(:,:) = quick_qm_struct%oSave(:,:)
@@ -134,6 +214,75 @@
 
         call gpu_upload_calculated(quick_qm_struct%o,quick_qm_struct%co, &
         quick_qm_struct%vec,quick_qm_struct%dense)
+
+        ! Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_
+        ! 100k_audit §18.12/§18.17/§18.18): upload this cycle's PDCSub-
+        ! derived compact density so the 2e-integral kernel's
+        ! FOCK_COMPACT_READ_DENSE macro can read it instead of the dense
+        ! devSim.dense just uploaded above. GPUUseCompactDense is only
+        ! ever true under quick_method%dcLocal (set once per geometry,
+        ! inidivcon.f90) -- for every other job this whole block is
+        ! skipped, dense P is the only thing the kernel reads, unchanged.
+        !
+        ! Stage B attempted and REVERTED (§18.19, 2026-12-18): tried
+        ! skipping/freeing the dense P upload above whenever this cycle's
+        ! use_compact_dense ends up true, to turn Stage A's proven-safe
+        ! read choice into an actual GPU memory reduction. Crashed
+        ! reproducibly inside cudaFree the first time any buffer actually
+        ! got freed mid-run -- both compute-sanitizer (memcheck, 0 device
+        ! errors) and an ASan host-heap-corruption build (0 errors, but a
+        ! symbolized backtrace pinning the crash exactly to that free
+        ! call) came back clean, and adding an explicit
+        ! gpuDeviceSynchronize() before the free (testing whether
+        ! memcheck's own serialization was masking an async race) didn't
+        ! help either. Root cause unresolved; reverted to dense P staying
+        ! uploaded unconditionally every cycle (Stage A's state) rather
+        ! than ship a crash. See §18.19 for the full diagnostic trail if
+        ! this gets revisited.
+        ! BUG FOUND (2026-12-18, job 7530020): PDCSub never participated in
+        ! the deltaO delta-density optimization -- that transform only ever
+        ! happened to %dense/%denseOld above (dense = dense - denseOld).
+        ! BuildCompactDenseBuf reading the FULL PDCSub every cycle once
+        ! deltaO activates (jscf>=ncyc, default cycle 3) fed the 2e-integral
+        ! kernel the FULL density while the rest of the DnC machinery
+        ! expected only the cycle's DELTA -- a compounding over-count that
+        ! diverged the gly6 DCLOCAL energy from -1299.5 to +424306 by cycle
+        ! 9. Fixed by excluding deltaO cycles outright (fall back to dense
+        ! for them).
+        !
+        ! §18.17 follow-up, take 2 (2026-12-18). First attempt: gave
+        ! PDCSub its own denseOld-style delta (PDCSubOld) so compactDense
+        ! could cover deltaO cycles too, not just the ~2 before it kicks
+        ! in. Looked mathematically sound (linear reassembly, same
+        ! snapshot timing as denseOld) but was wrong on HPC: true baseline
+        ! (no compactDense at all) converges gly6 RESIDUEBASIS DCLOCAL in
+        ! 13 cycles to -1299.501858360; that attempt took 28 cycles to a
+        ! different, wrong value (job 7530576).
+        !
+        ! Root cause (found after reverting and re-deriving from scratch):
+        ! not a PDCSubOld timing bug at all. DENSDIIS (dnc_scf.f90)
+        ! replaces %dense with a Pulay/Anderson-mixed combination of
+        ! several past densities every cycle once it has history --
+        ! PDCSub was never given the same treatment, so from the cycle
+        ! DIIS history first has >=2 entries onward, %dense and PDCSub
+        ! are simply different densities. The deltaO-exclusion fallback
+        ! below never noticed because it only ever read PDCSub at cycle
+        ! 2, the one point they still coincided by construction.
+        !
+        ! Fixed at the source instead (dnc_scf.f90's DENSDIIS block):
+        ! PDCSub now gets its own history (PDCSubHistory) and the exact
+        ! same COEFF combination %dense gets, so reassembly(PDCSub) stays
+        ! equal to %dense at every cycle, not just before DIIS history
+        ! builds up -- which is what the PDCSubOld delta (P_(k-1)-
+        ! P_(k-2)) actually needed to be correct in the first place. With
+        ! that in place, deltaO cycles are no longer excluded.
+        if (GPUUseCompactDense) then
+           compactDenseCycleValid = PDCSubValid
+           ! Only worth building when it'll actually be used.
+           if (compactDenseCycleValid) call BuildCompactDenseBuf(GPUCompactDenseBuf, GPUFragOffset, deltaO)
+           call gpu_upload_compact_dense(GPUCompactDenseBuf, compactDenseCycleValid)
+        endif
+
         call gpu_upload_cutoff(cutmatrix,quick_method%integralCutoff,quick_method%primLimit,quick_method%DMCutoff, &
                                 quick_method%coreIntegralCutoff)
 
@@ -186,14 +335,54 @@
                .not.quick_method%freq .and. GPUUseCompactO) then
               call gpu_download_compact_o(GPUCompactOBuf)
               call gpu_release_compact_o()
-              call GatherCompactO(GPUCompactOBuf, GPUFragOffset)
 
-              ! DCLOCALFOCK diagnostic, Track B.1 Stage 1 (see
-              ! ideas/quick_dnc_100k_audit): read-only, changes no SCF
-              ! output. Restricted to non-deltaO cycles -- see
-              ! CheckLocalFockStage1's header comment for why.
-              if (quick_method%dcLocalFock .and. .not. deltaO) then
-                 call CheckLocalFockStage1(GPUCompactOBuf, GPUFragOffset)
+              if (GPUUseCompactODirect) then
+                 ! Stage-1 cutover (ideas/quick_dnc_100k_audit §18.7/
+                 ! §18.8): skip the dense SET-then-ADD fold entirely.
+                 ! Maintain the persistent compact carry-forward instead
+                 ! -- SET on a full-rebuild cycle, element-wise ADD on a
+                 ! deltaO cycle -- exactly the scheme validated
+                 ! read-only by CheckCompactOSaveStage1 (machine-
+                 ! precision agreement with the real dense %o through
+                 ! the whole deltaO transition, both RESIDUEBASIS and
+                 ! ATOMBASIS, without CFMM).
+                 if (deltaO) then
+                    GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOSaveBuf(1:GPUFragOffset(np)) + &
+                        GPUCompactOBuf(1:GPUFragOffset(np))
+                 else
+                    GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOBuf(1:GPUFragOffset(np))
+                 endif
+              else
+                 call GatherCompactO(GPUCompactOBuf, GPUFragOffset)
+
+                 ! DCLOCALFOCK diagnostic, Track B.1 Stage 1 (see
+                 ! ideas/quick_dnc_100k_audit): read-only, changes no SCF
+                 ! output. Restricted to non-deltaO cycles -- see
+                 ! CheckLocalFockStage1's header comment for why.
+                 if (quick_method%dcLocalFock .and. .not. deltaO) then
+                    call CheckLocalFockStage1(GPUCompactOBuf, GPUFragOffset)
+
+                    ! Two-electron energy canonicalization diagnostic
+                    ! (ideas/quick_dnc_100k_audit §18.6/§18.7, Option A):
+                    ! read-only, changes no SCF output. Same gate as
+                    ! CheckLocalFockStage1 above (it needs %o = oneElecO +
+                    ! G_2e, true only right here, before CFMM's far-field
+                    ! add). See CheckLocalEnergyStage1's own header comment.
+                    call CheckLocalEnergyStage1(GPUCompactOBuf, GPUFragOffset)
+                 endif
+
+                 ! Cross-cycle compact-oSave diagnostic (ideas/quick_dnc_
+                 ! 100k_audit §18.7/§18.8, Option A continued): unlike the
+                 ! two diagnostics above, this one is NOT restricted to
+                 ! .not.deltaO -- it needs to run every cycle to validate
+                 ! tracking across the deltaO transition itself. Only
+                 ! meaningful without CFMM (this call site is before the
+                 ! far-field add, so %o is complete only when there's no
+                 ! far-field term to be missing). See
+                 ! CheckCompactOSaveStage1's own header comment.
+                 if (quick_method%dcLocalFock) then
+                    call CheckCompactOSaveStage1(GPUCompactOBuf, GPUFragOffset, deltaO)
+                 endif
               endif
            endif
 
@@ -240,13 +429,53 @@
  !    endif
 
   !  Remember the operator is symmetric
-     call copySym(quick_qm_struct%o,nbasis)
+     ! Stage-2 cutover, %o/%oSave (ideas/quick_dnc_100k_audit §18.9,
+     ! "Track B.2"/copySym step): under GPUUseCompactODirect, %o at this
+     ! point is Hcore-only, reseeded either by get1e's own dcLocalSkipOne
+     ! scatter (quick_oei_module.f90:498-524) or by BuildLocalOneElecDense
+     ! (inidivcon.f90:2270-2330) -- both are symmetric by construction
+     ! (their double loop ranges jtt/jtt2 over the SAME fragment-local set,
+     ! and DCLogic/invOneEOverlap/OneDCSub are each symmetric in their two
+     ! atom arguments), and nothing else writes to %o between that reseed
+     ! and here under this gate (gpu_get_cshell_eri's own dense-%o
+     ! download-sum is itself skipped under use_compact_o -- gpu.cu's
+     ! gpu_get2e_getxc_drivers.h). copySym is therefore a verified no-op
+     ! here, not just an assumed one; skip it to remove one more thing that
+     ! would otherwise require %o to already be a real dense array.
+     if (.not. GPUUseCompactODirect) call copySym(quick_qm_struct%o,nbasis)
 
   !  recover density if calculate difference
      if (deltaO) quick_qm_struct%dense(:,:) = quick_qm_struct%denseSave(:,:)
 
   !  Give the energy, E=1/2*sigma[i,j](Pij*(Fji+Hcoreji))
-  if(quick_method%printEnergy) call getCshellEriEnergy
+  ! Stage-2 cutover, %o/%oSave (ideas/quick_dnc_100k_audit §18.9): under
+  ! GPUUseCompactODirect, get1eEnergy above already set Eel = E1e =
+  ! Tr(P*Hcore) via its own compact (OneDCSub-based) reconstruction --
+  ! get_cshell_eri_energy's Sum2Mat(dense, o) term, with %o Hcore-only
+  ! under this gate, computes that SAME Tr(P*Hcore) again via a dense
+  ! read, then (E1e + that)/2 averages two numerically-near-identical
+  ! copies of the same quantity back down to ~E1e. Skipping the call
+  ! removes a dense-%o read that was mathematically redundant with E1e
+  ! (confirmed via get1eEnergy's own formula, quick_oei_module.f90) while
+  ! leaving Eel at the same value (E1e) that AddTwoElecEnergyFromCompact
+  ! below already expects and builds its correction on top of --
+  ! AddTwoElecEnergyFromCompact itself never reads %o (only %dense and
+  ! %Eel, inidivcon.f90:2816-2874), so it is unaffected either way.
+  if(quick_method%printEnergy .and. .not. GPUUseCompactODirect) call getCshellEriEnergy
+
+  ! Stage-1 cutover (ideas/quick_dnc_100k_audit §18.7/§18.8): under
+  ! GPUUseCompactODirect, dense %o/getCshellEriEnergy above never had
+  ! the two-electron term folded in at all (dense %o is Hcore-only
+  ! throughout this cutover) -- add the missing 0.5*sum(P*G2e) term via
+  ! the canonical-owner sum over the carried-forward compact buffer
+  ! (GPUCompactOSaveBuf, NOT the raw per-cycle GPUCompactOBuf -- the
+  ! latter is only this cycle's own delta on a deltaO cycle, not the
+  ! complete two-electron operator; using it directly here was the root
+  ! cause behind both of this session's earlier failed attempts, which
+  ! reproduced the identical wrong energy until this was fixed).
+  if (quick_method%printEnergy .and. GPUUseCompactODirect) then
+     call AddTwoElecEnergyFromCompact(GPUCompactOSaveBuf, GPUFragOffset)
+  endif
 
 !write(*,*) "2e Energy added", quick_qm_struct%Eel
 

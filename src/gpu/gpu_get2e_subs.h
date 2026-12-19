@@ -148,6 +148,81 @@ __device__ static inline void FOCK_ATOMIC_ADD_O(const int row, const int col, co
     }
 }
 
+/*
+ Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit
+ §18.12/§18.17). Mirrors FOCK_ATOMIC_ADD_O's own fragment-intersection
+ search exactly (same nfr x nfc loop over fragBasisCount[row] x
+ fragBasisCount[col], same fragBasisList/fragBasisLocalIdx/fragOffset/
+ fragNbasis lookup) -- the identical asymptotic cost as that write-side
+ macro, which is already in production (Phase 4). Additionally applies the
+ buffer1-buffer1 exclusion (fragBasisBuffer1) and the invDCOverlap weight
+ that reassembling P (not just gathering O) needs -- validated read-only,
+ exact-zero, by CheckCompactDenseStage1 (inidivcon.f90) against this exact
+ formula before this macro was written.
+
+ devSim.use_compact_dense is false (the original, unconditional dense
+ devSim.dense read below) for every job outside the quick_method%dcLocal
+ gate -- see gpu_upload_compact_dense_map_'s own gate, gpu.cu. Only ever
+ called from the closed-shell (!OSHELL) density read sites below; OSHELL
+ keeps reading dense/denseb directly, unchanged.
+ */
+__device__ static inline QUICKDouble FOCK_COMPACT_READ_DENSE(const int row, const int col)
+{
+    if (!devSim.use_compact_dense) {
+        return LOC2(devSim.dense, row, col, devSim.nbasis, devSim.nbasis);
+    }
+
+    int arow = devSim.ncenter[row] - 1; // devSim.ncenter is 1-based (Fortran quick_basis%ncenter)
+    int acol = devSim.ncenter[col] - 1;
+
+    // dcOverlapOffset is 0-based (dcOverlapOffset[0]=0, same convention as
+    // fragOffset/GPUFragOffset): atom arow's (0-based) neighbors occupy
+    // dcOverlapNeighbor[dcOverlapOffset[arow] : dcOverlapOffset[arow+1]),
+    // matching the host-side SparseInvDCOverlapLookup's own
+    // DCOverlapOffset(iatom-1)+1 : DCOverlapOffset(iatom) (1-based) range
+    // exactly, re-expressed 0-based.
+    QUICKDouble w = 0.0;
+    int wstart = devSim.dcOverlapOffset[arow];
+    int wend = devSim.dcOverlapOffset[arow + 1];
+    for (int idx = wstart; idx < wend; idx++) {
+        if (devSim.dcOverlapNeighbor[idx] - 1 == acol) {
+            w = devSim.dcOverlapWeight[idx];
+            break;
+        }
+    }
+    if (w == 0.0) {
+        // No DCOverlap entry for this atom pair -- the dense reassembly
+        // never adds anything for it either (see invDCOverlap's own
+        // declaration comment, quick_divcon_module.f90), so the true
+        // value is exactly zero; nothing to gather.
+        return 0.0;
+    }
+
+    QUICKDouble val = 0.0;
+    int nfr = devSim.fragBasisCount[row];
+    int nfc = devSim.fragBasisCount[col];
+
+    for (int kr = 0; kr < nfr; kr++) {
+        int fr = LOC2(devSim.fragBasisList, row, kr, devSim.nbasis, devSim.fragMaxOverlap);
+        for (int kc = 0; kc < nfc; kc++) {
+            int fc = LOC2(devSim.fragBasisList, col, kc, devSim.nbasis, devSim.fragMaxOverlap);
+            if (fr == fc) {
+                bool excluded = (LOC2(devSim.fragBasisBuffer1, row, kr, devSim.nbasis, devSim.fragMaxOverlap) == 1
+                        && LOC2(devSim.fragBasisBuffer1, col, kc, devSim.nbasis, devSim.fragMaxOverlap) == 1);
+                if (!excluded) {
+                    int lr = LOC2(devSim.fragBasisLocalIdx, row, kr, devSim.nbasis, devSim.fragMaxOverlap) - 1;
+                    int lc = LOC2(devSim.fragBasisLocalIdx, col, kc, devSim.nbasis, devSim.fragMaxOverlap) - 1;
+                    int nb = devSim.fragNbasis[fr - 1];
+                    int base = devSim.fragOffset[fr - 1];
+                    val += devSim.denseCompact[base + lc * nb + lr];
+                }
+            }
+        }
+    }
+
+    return w * val;
+}
+
   #if !defined(OSHELL)
 __device__ static inline bool call_iclass(const int I, const int J, const int K, const int L,
         const int II, const int JJ, const int KK, const int LL)
@@ -539,12 +614,12 @@ __device__ static inline void iclass_spdf10
                             QUICKDouble DENSELJB = (QUICKDouble) LOC2(devSim.denseb, LLL - 1, JJJ - 1, devSim.nbasis, devSim.nbasis);
                             QUICKDouble DENSELIB = (QUICKDouble) LOC2(devSim.denseb, LLL - 1, III - 1, devSim.nbasis, devSim.nbasis);
 #else
-                            QUICKDouble DENSEKI = (QUICKDouble) LOC2(devSim.dense, KKK - 1, III - 1, devSim.nbasis, devSim.nbasis);
-                            QUICKDouble DENSEKJ = (QUICKDouble) LOC2(devSim.dense, KKK - 1, JJJ - 1, devSim.nbasis, devSim.nbasis);
-                            QUICKDouble DENSELJ = (QUICKDouble) LOC2(devSim.dense, LLL - 1, JJJ - 1, devSim.nbasis, devSim.nbasis);
-                            QUICKDouble DENSELI = (QUICKDouble) LOC2(devSim.dense, LLL - 1, III - 1, devSim.nbasis, devSim.nbasis);
-                            QUICKDouble DENSELK = (QUICKDouble) LOC2(devSim.dense, LLL - 1, KKK - 1, devSim.nbasis, devSim.nbasis);
-                            QUICKDouble DENSEJI = (QUICKDouble) LOC2(devSim.dense, JJJ - 1, III - 1, devSim.nbasis, devSim.nbasis);
+                            QUICKDouble DENSEKI = (QUICKDouble) FOCK_COMPACT_READ_DENSE(KKK - 1, III - 1);
+                            QUICKDouble DENSEKJ = (QUICKDouble) FOCK_COMPACT_READ_DENSE(KKK - 1, JJJ - 1);
+                            QUICKDouble DENSELJ = (QUICKDouble) FOCK_COMPACT_READ_DENSE(LLL - 1, JJJ - 1);
+                            QUICKDouble DENSELI = (QUICKDouble) FOCK_COMPACT_READ_DENSE(LLL - 1, III - 1);
+                            QUICKDouble DENSELK = (QUICKDouble) FOCK_COMPACT_READ_DENSE(LLL - 1, KKK - 1);
+                            QUICKDouble DENSEJI = (QUICKDouble) FOCK_COMPACT_READ_DENSE(JJJ - 1, III - 1);
 #endif
 
                             // ATOMIC ADD VALUE 1
