@@ -1498,7 +1498,11 @@ subroutine fermiUSCF(efermi,jscf,fermi_ok)
                   ! assembly after the gksub-precompute merge made the old
                   ! per-iteration site this was originally written against
                   ! dead code.
+#ifdef MPIV
+                  if (quick_method%dcLocal .and. .not.bMPI) then
+#else
                   if (quick_method%dcLocal) then
+#endif
                      wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                   else
                      wInvOv = invdcoverlap(Iblockatom,Jblockatom)

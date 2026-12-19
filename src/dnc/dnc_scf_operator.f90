@@ -110,16 +110,31 @@
      ! every other qualifying job on the original, long-validated dense
      ! GatherCompactO fold (the "else" branch below), unchanged.
      call get_environment_variable('QUICK_CFMM', status=envStatCFMM)
+     ! CFMM extension (2026-12-19, ideas/quick_dnc_100k_audit §16): no
+     ! longer excluded outright -- cfmm_jfar's far-field now folds into
+     ! GPUCompactOSaveBuf via GPUCFMMFarCompactBuf (dnc_cfmm_far below)
+     ! instead of requiring a persistent dense %o. Still excludes the
+     ! QUICK_CFMM_OVERLAP=1 opt-in mode specifically (dnc_cfmm_overlap(),
+     ! defined below in this same subroutine) -- that mode calls
+     ! dnc_cfmm_far() earlier in the cycle, before this cycle's near-field
+     ! SET/ADD into GPUCompactOSaveBuf has run, which the fold-in above
+     ! assumes already done. (envStatCFMM is still read here for anyone
+     ! re-adding a CFMM-conditioned clause later; unused on its own now.)
      GPUUseCompactODirect = quick_method%DivCon .and. quick_method%densdiis .and. &
          quick_method%dcLocal .and. &
          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
          .not.quick_method%grad .and. .not.quick_method%opt .and. &
          .not.quick_method%freq .and. GPUUseCompactO .and. &
-         .not.quick_method%cfmm .and. .not.quick_method%dft .and. &
-         .not.(envStatCFMM == 0 .or. envStatCFMM == -1)
-#if defined(MPIV)
-     GPUUseCompactODirect = GPUUseCompactODirect .and. .not.bMPI
-#endif
+         .not.quick_method%dft .and. .not. dnc_cfmm_overlap()
+     ! MPI extension (2026-12-19, ideas/quick_dnc_100k_audit): the
+     ! .not.bMPI exclusion this line used to add is gone now that
+     ! GPUCompactOSaveBuf's SET/ADD below is MPI_ALLREDUCE'd across
+     ! ranks (with the same master-only accumulate guard the oSave
+     ! restore above uses) -- every other consumer of this flag
+     ! (OdcsubFromCompact, AddTwoElecEnergyFromCompact, both
+     ! inidivcon.f90) already loops over every fragment globally and
+     ! reads only already-rank-identical data, so they needed no
+     ! changes of their own.
 
   !-----------------------------------------------------------------
   !  Step 1. evaluate 1e integrals
@@ -356,12 +371,50 @@
                  ! precision agreement with the real dense %o through
                  ! the whole deltaO transition, both RESIDUEBASIS and
                  ! ATOMBASIS, without CFMM).
+                 !
+                 ! MPI extension (2026-12-19, ideas/quick_dnc_100k_audit):
+                 ! GPUCompactOBuf is this rank's own PARTIAL two-electron
+                 ! contribution under MPI (2e-integral shell-pair work is
+                 ! MPI-distributed), same as on the GatherCompactO/dense
+                 ! %o path below -- but unlike that path, nothing
+                 ! downstream of this branch ever reduces it across ranks
+                 ! (it never touches dense %o, which is what gets its own
+                 ! MPI_ALLREDUCE further down this subroutine). On a
+                 ! deltaO (ADD) cycle, every rank's existing
+                 ! GPUCompactOSaveBuf already holds the correct GLOBAL
+                 ! running total from the prior reduction -- adding each
+                 ! rank's own partial delta on top of that, then reducing
+                 ! again, would sum nranks copies of the old total (the
+                 ! same bug class the oSave restore above this was fixed
+                 ! for). So non-master ranks add their own delta onto a
+                 ! zeroed copy instead of their real running total; the
+                 ! ALLREDUCE afterwards then gives master's (real_total +
+                 ! its own delta) summed with every other rank's (0 + its
+                 ! own delta) = real_total + the full cycle's delta,
+                 ! identically on every rank. The SET (non-deltaO) case
+                 ! has no running total to protect -- every rank just
+                 ! contributes its own partial GPUCompactOBuf, and the
+                 ! same ALLREDUCE sums them into the fresh global total.
                  if (deltaO) then
+#ifdef MPIV
+                    if (bMPI .and. .not.master) then
+                       GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOBuf(1:GPUFragOffset(np))
+                    else
+#endif
                     GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOSaveBuf(1:GPUFragOffset(np)) + &
                         GPUCompactOBuf(1:GPUFragOffset(np))
+#ifdef MPIV
+                    endif
+#endif
                  else
                     GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOBuf(1:GPUFragOffset(np))
                  endif
+#ifdef MPIV
+                 if (bMPI) then
+                    call MPI_ALLREDUCE(MPI_IN_PLACE, GPUCompactOSaveBuf(1:GPUFragOffset(np)), GPUFragOffset(np), &
+                       mpi_double_precision, MPI_SUM, quick_comm, quick_mpi_error)
+                 endif
+#endif
               else
                  call GatherCompactO(GPUCompactOBuf, GPUFragOffset)
 
@@ -484,9 +537,20 @@
   ! complete two-electron operator; using it directly here was the root
   ! cause behind both of this session's earlier failed attempts, which
   ! reproduced the identical wrong energy until this was fixed).
-  if (quick_method%printEnergy .and. GPUUseCompactODirect) then
-     call AddTwoElecEnergyFromCompact(GPUCompactOSaveBuf, GPUFragOffset)
-  endif
+  !
+  ! MPI extension (2026-12-19): moved from here to right after the MPI
+  ! reduction block below (dnc_scf_operator.f90, after the %Eel
+  ! ALLREDUCE). AddTwoElecEnergyFromCompact adds e2eCompact, which --
+  ! unlike E1e above -- is already the complete, identical value on
+  ! every rank (GPUCompactOSaveBuf is globally-reduced by this point,
+  ! and the canonical-owner sum itself loops over every fragment
+  ! globally, redundantly, on every rank). Calling it here, before the
+  ! %Eel ALLREDUCE(SUM) further down, meant that already-complete value
+  ! got summed again across ranks -- multiplying it by nranks (invisible
+  ! at -np 1, a 4x inflation at -np 4, reproducing the +139190 Ha
+  ! "implausible orbital energies" blowup, job 7540629). Calling it
+  ! after that reduce instead adds it exactly once, on every rank, on
+  ! top of the now-correctly-reduced E1e.
 
 !write(*,*) "2e Energy added", quick_qm_struct%Eel
 
@@ -597,6 +661,13 @@
      timer_cumer%TEred=timer_cumer%TEred+timer_end%TEred-timer_begin%TEred
 
 #endif
+
+     ! See this call's own header comment (above, where it used to sit,
+     ! right after getCshellEriEnergy) for why it now runs here instead --
+     ! after the %Eel ALLREDUCE above, not before it.
+     if (quick_method%printEnergy .and. GPUUseCompactODirect) then
+        call AddTwoElecEnergyFromCompact(GPUCompactOSaveBuf, GPUFragOffset)
+     endif
 
      ! Save the fully-combined operator for the deltaO acceleration path's
      ! restore at the top of the next cycle. On an MPI build this is now
@@ -846,16 +917,52 @@
   ! The far-field J of this cycle, added straight into the Fock matrix
   ! (no nbasis x nbasis temporary); once per cycle. Called by
   ! dnc_cfmm_end, or earlier, while the GPU kernels run (QUICK_CFMM_OVERLAP).
+  !
+  ! CFMM Option A extension (2026-12-19, ideas/quick_dnc_100k_audit §16):
+  ! under GPUUseCompactODirect, %o is never a real persistent operator
+  ! (Hcore-only, dead work -- see Phase 5's own comments above), so
+  ! cfmm_jfar cannot write into it the way it does for the dense path.
+  ! Give it a throwaway, zeroed dense scratch instead (discarded right
+  ! after use -- exactly the "transient scratch" design from the audit
+  ! doc's §16 Track B.1/B.2 redesign), slice its local-fragment-block
+  ! pairs into the same flat compact layout GPUCompactOSaveBuf already
+  ! uses (ScatterFarFieldToCompact, inidivcon.f90, loops every fragment
+  ! globally, same as GatherCompactO), reduce that slice across ranks on
+  ! its own (each rank only computed its own atoms' far-field pairs,
+  ! same as the dense path -- dnc_cfmm_end's own comment), then fold the
+  ! now-fully-reduced result onto GPUCompactOSaveBuf. Excluded under
+  ! QUICK_CFMM_OVERLAP=1 (GPUUseCompactODirect's own gate,
+  ! quick_divcon_module.f90) -- that mode calls this subroutine before
+  ! this cycle's near-field SET/ADD has happened yet, which this timing
+  ! assumes already done.
   !-----------------------------------------------------------------
   subroutine dnc_cfmm_far()
      use quick_cfmm_module, only: cfmm_jfar, cfmm_lmax, cfmm_nterm, cfmm_cost_full, cfmm_cost_used
+     use quick_divcon_module, only: GPUCFMMFarCompactBuf
      double precision :: t0, t1
+     double precision, allocatable :: oFarScratch(:,:)
      if (.not. cfmm_prod .or. cfmm_far_done) return
      cfmm_nterm = 0
      cfmm_cost_full = 0
      cfmm_cost_used = 0
      call cpu_time(t0)
-     call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, quick_qm_struct%o, add=.true.)
+     if (GPUUseCompactODirect) then
+        allocate(oFarScratch(nbasis,nbasis))
+        oFarScratch = 0.0d0
+        call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, oFarScratch, add=.true.)
+        call ScatterFarFieldToCompact(oFarScratch, GPUCFMMFarCompactBuf, GPUFragOffset)
+        deallocate(oFarScratch)
+#ifdef MPIV
+        if (bMPI) then
+           call MPI_ALLREDUCE(MPI_IN_PLACE, GPUCFMMFarCompactBuf(1:GPUFragOffset(np)), GPUFragOffset(np), &
+              mpi_double_precision, MPI_SUM, quick_comm, quick_mpi_error)
+        endif
+#endif
+        GPUCompactOSaveBuf(1:GPUFragOffset(np)) = GPUCompactOSaveBuf(1:GPUFragOffset(np)) + &
+           GPUCFMMFarCompactBuf(1:GPUFragOffset(np))
+     else
+        call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, quick_qm_struct%o, add=.true.)
+     endif
      call cpu_time(t1)
      cfmm_tfar = t1 - t0
      cfmm_far_done = .true.

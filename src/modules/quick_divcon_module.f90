@@ -76,6 +76,22 @@ module quick_divcon_module
     ! that flag's own comment).
     double precision, dimension(:), allocatable :: GPUCompactOSaveBuf
 
+    ! CFMM extension (2026-12-19, ideas/quick_dnc_100k_audit §16/"CFMM
+    ! Option A"): cfmm_jfar's far-field J, sliced into this cycle's
+    ! local-fragment-block pairs using the exact same flat layout as
+    ! GPUCompactOSaveBuf (built by ScatterFarFieldToCompact,
+    ! inidivcon.f90, from a throwaway dense scratch array cfmm_jfar
+    ! writes into under GPUUseCompactODirect -- never the real %o).
+    ! MPI-reduced on its own (each rank's far-field is only its own
+    ! atoms' pairs, per dnc_cfmm_end's existing comment), THEN added
+    ! element-wise onto the already-reduced GPUCompactOSaveBuf -- kept as
+    ! its own buffer rather than added in-place so its own ALLREDUCE
+    ! never re-reduces the near-field total already sitting in
+    ! GPUCompactOSaveBuf (the same double-count bug class the %Eel
+    ! reduction had). Allocated once per geometry alongside
+    ! GPUCompactOSaveBuf.
+    double precision, dimension(:), allocatable :: GPUCFMMFarCompactBuf
+
     ! Whether this cycle's compact carry-forward (GPUCompactOSaveBuf)
     ! should be used directly in place of the dense GatherCompactO
     ! fold -- i.e. whether the full stage-1 cutover (Odcsub extraction +
@@ -85,8 +101,19 @@ module quick_divcon_module
     ! OdcsubFromCompact) -- a single module flag shared by both call
     ! sites, not two independently-recomputed conditions (a
     ! gating-consistency bug this exact pattern fixed earlier this
-    ! session). Gated OFF whenever CFMM, DFT, or MPI is active -- none of
-    ! those are validated yet (see ideas/quick_dnc_100k_audit §18.8).
+    ! session). MPI extension (2026-12-19): no longer excluded under
+    ! bMPI (dnc_scf_operator.f90's own ALLREDUCE on GPUCompactOSaveBuf,
+    ! plus OdcsubFromCompact's rank-local fragment restriction, inidivcon.f90).
+    ! CFMM extension (2026-12-19): no longer excluded under CFMM either,
+    ! now that cfmm_jfar's far-field is folded into GPUCompactOSaveBuf
+    ! via GPUCFMMFarCompactBuf above instead of requiring a persistent
+    ! dense %o. Still excluded under DFT (never attempted) and the
+    ! QUICK_CFMM_OVERLAP=1 opt-in performance mode (dnc_cfmm_overlap()
+    ! below) -- that mode calls dnc_cfmm_far() EARLIER in the cycle,
+    ! before GPUCompactOSaveBuf's own near-field SET/ADD for this cycle
+    ! has happened, so folding the far-field in at that point would be
+    ! overwritten or double-counted; not worth the added complexity for
+    ! a niche, opt-in flag.
     logical :: GPUUseCompactODirect = .false.
 
     ! Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_100k_audit

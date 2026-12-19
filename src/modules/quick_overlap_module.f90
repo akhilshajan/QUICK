@@ -207,10 +207,12 @@ subroutine fullx
    ! did not touch, so this gate stays off rather than risk a crash on an
    ! unallocated array when any of them is combined with DCLOCAL.
    logical :: dcLocalSkipS
+   ! CFMM no longer excluded here -- see inidivcon.f90's divideS copy of
+   ! this gate for why.
    dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
        .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
        .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.quick_method%sadmo .and. &
        .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
        .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
 

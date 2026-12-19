@@ -304,11 +304,19 @@ subroutine electdiisdc(jscf,ierr)
    ! reformulated: it is a guess-quality warning, not load-bearing for
    ! convergence (fermiSCF's own per-cycle Tr(P.S) check, reformulated
    ! fragment-locally under this same gate, is what actually matters).
+   ! CFMM extension (2026-12-19): this condition is electdiisdc's own
+   ! local copy (fermiSCF's dcLocalSkipS, a different subroutine, is not
+   ! in scope here) -- previously still had .not.quick_method%cfmm baked
+   ! in after that exclusion was removed from every other copy, so for
+   ! CFMM+DCLOCAL this stayed false and .not.(false)=true kept this block
+   ! reading the now-unallocated %s, segfaulting on the very first SCF
+   ! cycle (job 7541443, trpcage_resbasis_*_cfmm_dclocal). Removed here
+   ! too, to match.
    if (jscf .eq. 1 .and. .not. ( &
        quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
        .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
        .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.quick_method%sadmo .and. &
        .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
        .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata ) ) then
       trdens = 0.0d0
@@ -1139,23 +1147,37 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    logical :: dcLocalSkipS
    logical :: dcLocalSkipDCOverlap
 
+   ! DCLOCAL phase 2 (S), real wiring (ideas/quick_dnc_100k_audit): computed
+   ! here (not just at its other copy below, ~line 1680) because the MPI
+   ! broadcast guard right below needs it early. CFMM extension
+   ! (2026-12-19): this used to be a SEPARATE, stale copy of dcLocalSkipS's
+   ! own condition with .not.quick_method%cfmm still baked in, left behind
+   ! when the real dcLocalSkipS (below) had that exclusion removed -- for
+   ! CFMM+DCLOCAL that stale copy stayed false, so .not.(false)=true kept
+   ! broadcasting into quick_qm_struct%s even though it's unallocated under
+   ! the real (now CFMM-inclusive) dcLocalSkipS, segfaulting every rank
+   ! (job 7541443, trpcage_resbasis_*_cfmm_dclocal). Now a single
+   ! computation, reused at both call sites (the copy below just re-assigns
+   ! the same value, kept for its own explanatory comment there).
+   dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+       .not.quick_method%sadmo .and. &
+       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
    myrank = 0
 #ifdef MPIV
    if (bMPI) then
       myrank =quick_comm_rank
-      ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): quick_qm_struct%s
-      ! is never allocated under this gate (see allocate_quick_qm_struct,
-      ! quick_calculated_module.f90) -- broadcasting into it would touch
-      ! unallocated memory on every rank. fermiSCF no longer reads %s under
-      ! this same gate (aloc below reads Smatrixdcsub directly; the Tr(P.S)
-      ! check further down uses the fragment-local reformulation instead),
-      ! so the broadcast is simply unneeded here, not merely unsafe.
-      if (.not.(quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
-          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
-          .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-          .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
-          .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
-          .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata)) then
+      ! quick_qm_struct%s is never allocated under dcLocalSkipS (see
+      ! allocate_quick_qm_struct, quick_calculated_module.f90) --
+      ! broadcasting into it would touch unallocated memory on every rank.
+      ! fermiSCF no longer reads %s under this same gate (aloc below reads
+      ! Smatrixdcsub directly; the Tr(P.S) check further down uses the
+      ! fragment-local reformulation instead), so the broadcast is simply
+      ! unneeded here, not merely unsafe.
+      if (.not. dcLocalSkipS) then
          call MPI_BCAST(quick_qm_struct%s,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
       endif
 !     already on each process
@@ -1370,7 +1392,11 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
             do jtt2=1,dcsubn(itt)
                Jblockatom=dcsub(itt,jtt2)
                if(dclogic(jtt,jtt2,ifrag).eq.0)then
+#ifdef MPIV
+                  if (quick_method%dcLocal .and. .not.bMPI) then
+#else
                   if (quick_method%dcLocal) then
+#endif
                      wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                   else
                      wInvOv = invdcoverlap(Iblockatom,Jblockatom)
@@ -1611,7 +1637,11 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
             do jtt2=1,dcsubn(itt)
                Jblockatom=dcsub(itt,jtt2)
                if(dclogic(jtt,jtt2,ifrag).eq.0)then
+#ifdef MPIV
+                  if (quick_method%dcLocal .and. .not.bMPI) then
+#else
                   if (quick_method%dcLocal) then
+#endif
                      wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                   else
                      wInvOv = invdcoverlap(Iblockatom,Jblockatom)
@@ -1660,12 +1690,10 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    ! cycles through convergence: max|dense| outside this same covered set
    ! was exactly 0.0 every cycle -- not merely small). Off this gate,
    ! unchanged: the original dense double loop.
-   dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
-       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
-       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
-       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
-       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+   ! CFMM no longer excluded here -- see inidivcon.f90's divideS copy of
+   ! this gate for why (this aliases Phase 6's dcLocalSkipDCOverlap too).
+   ! Already computed early in this subroutine (above, by the MPI
+   ! broadcast guard) -- not recomputed here, just left set from there.
 
    dcLocalSkipDCOverlap = dcLocalSkipS
 
@@ -1701,7 +1729,11 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
                do jtt2=1,dcsubn(itt)
                   Jblockatom=dcsub(itt,jtt2)
                   if(dclogic(jtt,jtt2,ifrag).eq.0)then
+#ifdef MPIV
+                     if (quick_method%dcLocal .and. .not.bMPI) then
+#else
                      if (quick_method%dcLocal) then
+#endif
                         wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                      else
                         wInvOv = invdcoverlap(Iblockatom,Jblockatom)

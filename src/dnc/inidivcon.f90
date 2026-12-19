@@ -47,6 +47,7 @@ subroutine inidivcon(natomsaved)
                                  mpi_dc_fragn, mpi_dc_frag, mpi_dc_nbasis, BasisFragMaxOverlap, &
                                  BasisFragCount, BasisFragList, BasisFragLocalIdx, BasisFragBuffer1, &
                                  GPUFragOffset, GPUUseCompactO, GPUCompactOBuf, GPUCompactOSaveBuf, &
+                                 GPUCFMMFarCompactBuf, &
                                  GPUUseCompactDense, GPUCompactDenseBuf, PDCSubValid, &
                                  DCOverlapOffset, DCOverlapNeighbor, DCOverlapWeight
   use quick_basis_module, only: quick_basis, nbasis, jshell, dense_prim_tables
@@ -279,12 +280,41 @@ subroutine inidivcon(natomsaved)
   !-------------------END MPI/ALL NODES--------------------------------
 #endif
 
+  ! CFMM extension (2026-12-19): .not.quick_method%cfmm removed here too,
+  ! to match dnc_scf.f90's fermiSCF copy of this same condition (now
+  ! CFMM-inclusive) -- this is the allocation-time copy (decides whether
+  ! dcoverlap/invdcoverlap below get allocated at all), so leaving it
+  ! stale would have been merely a missed memory optimization for CFMM,
+  ! not a crash (the dense arrays would just stay allocated), but kept
+  ! consistent anyway -- a module flag computed independently in two
+  ! places instead of once is exactly the gating-consistency bug class
+  ! already fixed once this session (GPUUseCompactODirect).
   dcLocalSkipDCOverlap = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-      .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+      .not.quick_method%sadmo .and. &
       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+  ! cudampi+DCLOCAL segfault fix, part 2 (2026-12-19, ideas/quick_dnc_100k_audit):
+  ! BuildSparseDCOverlap (Phase 6 piece 1, below) that this skip's whole
+  ! point is to make safe to rely on instead of the dense array is itself
+  ! #ifndef MPIV only -- under MPI it never runs, so DCOverlapOffset/
+  ! Neighbor/Weight stay unallocated forever. Without this exclusion,
+  ! dcLocalSkipDCOverlap still skipped the dense invDCOverlap/DCOverlap
+  ! allocation under MPI too (its own condition above has no MPI
+  ! exclusion), leaving every SparseInvDCOverlapLookup caller (dnc_scf.f90/
+  ! dnc_uscf.f90) reading those never-allocated sparse arrays whenever
+  ! quick_method%dcLocal was set -- confirmed via a symbolized ASan crash
+  ! inside SparseInvDCOverlapLookup, called from FermiSCF, on an MPI rank.
+  ! Keeping the dense array allocated under MPI isn't enough by itself
+  ! though -- see the matching .not.bMPI added to every
+  ! SparseInvDCOverlapLookup call site's own quick_method%dcLocal check,
+  ! which is what actually routes those callers back to reading dense
+  ! invdcoverlap under MPI instead of calling the sparse lookup at all.
+#ifdef MPIV
+  if (bMPI) dcLocalSkipDCOverlap = .false.
+#endif
 
   ! Allocate Varibles
 
@@ -1334,6 +1364,14 @@ subroutine inidivcon(natomsaved)
            if (allocated(GPUCompactOSaveBuf)) deallocate(GPUCompactOSaveBuf)
            allocate(GPUCompactOSaveBuf(GPUFragOffset(np)))
 
+           ! CFMM Option A extension (2026-12-19): same size/layout, same
+           ! allocate-alongside-GPUCompactOSaveBuf pattern. Only written
+           ! to on a cycle that actually has cfmm_prod active (dnc_cfmm_far,
+           ! dnc_scf_operator.f90); harmless to allocate unconditionally
+           ! here regardless of whether CFMM ends up on for this run.
+           if (allocated(GPUCFMMFarCompactBuf)) deallocate(GPUCFMMFarCompactBuf)
+           allocate(GPUCFMMFarCompactBuf(GPUFragOffset(np)))
+
            ! Phase 6 kernel-read cutover ("compactDense", ideas/quick_dnc_
            ! 100k_audit §18.12/§18.17): upload the sparse invDCOverlap CSR
            ! (DCOverlapOffset/Neighbor/Weight, piece 1) + the buffer1-
@@ -1432,9 +1470,16 @@ end subroutine inidivcon
 ! lazily, from Onedivided, the first consumer that needs it.
 subroutine BuildOneEWeight
   use quick_divcon_module, only: np, dcsubn, dcsub, DCLogic, invOneEOverlap
+#ifdef MPIV
+  use quick_divcon_module, only: mpi_dc_fragn, mpi_dc_frag
+#endif
   use quick_molspec_module, only: quick_molspec
+#ifdef MPIV
+  use mpi
+  use quick_mpi_module, only: bMPI, quick_comm, quick_comm_rank, quick_mpi_error
+#endif
   implicit none
-  integer :: itt, jtt, jtt2, Iblockatom, Jblockatom, natomt
+  integer :: itt, jtt, jtt2, Iblockatom, Jblockatom, natomt, ifrag, myrank
   integer, allocatable :: cnt(:,:)
 
   if (allocated(invOneEOverlap)) return
@@ -1452,17 +1497,51 @@ subroutine BuildOneEWeight
   allocate(cnt(natomt,natomt))
   cnt = 0
 
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+#endif
+
+  ! cudampi+DCLOCAL segfault fix (2026-12-19, ideas/quick_dnc_100k_audit):
+  ! DCLogic's 3rd dimension is sized to this rank's own LOCAL fragment
+  ! count under MPI (f85efe9c "parallelize DCLogic" -- see dnc_scf.f90's
+  ! dc_assemble_density, which already indexes it via mpi_dc_frag/
+  ! mpi_dc_fragn), not the global np. The old "do itt=1,np ...
+  ! DCLogic(jtt,jtt2,itt)" loop below indexed straight past DCLogic's
+  ! real bound on every rank that doesn't own all np fragments, landing
+  ! far outside the allocation -- confirmed via an ASan-instrumented
+  ! build: plain SIGSEGV at this exact line, no ASan heap-overflow
+  ! report, because the offset lands outside any redzone, in unmapped
+  ! memory. Fixed to loop over this rank's own fragments only, same
+  ! remapping dc_assemble_density uses for this identical indexing.
+  ! That makes cnt a per-rank PARTIAL count, so it's summed across ranks
+  ! below before computing invOneEOverlap, matching how %o's own
+  ! compact-O fold is reduced across ranks elsewhere in this pipeline --
+  ! the result is the same true global weight on every rank this would
+  ! have produced before DCLogic stopped being broadcast whole.
+#ifdef MPIV
+  do ifrag=1, mpi_dc_fragn(myrank)
+     itt = mpi_dc_frag(myrank, ifrag)
+#else
   do itt=1,np
+     ifrag=itt
+#endif
      do jtt=1,dcsubn(itt)
         Iblockatom=dcsub(itt,jtt)
         do jtt2=1,dcsubn(itt)
            Jblockatom=dcsub(itt,jtt2)
-           if (DCLogic(jtt,jtt2,itt).eq.0) then
+           if (DCLogic(jtt,jtt2,ifrag).eq.0) then
               cnt(Iblockatom,Jblockatom) = cnt(Iblockatom,Jblockatom) + 1
            endif
         enddo
      enddo
   enddo
+
+#ifdef MPIV
+  if (bMPI) then
+     call MPI_ALLREDUCE(MPI_IN_PLACE, cnt, natomt*natomt, mpi_integer, MPI_SUM, quick_comm, quick_mpi_error)
+  endif
+#endif
 
   allocate(invOneEOverlap(natomt,natomt))
   where (cnt .gt. 0)
@@ -1809,10 +1888,21 @@ subroutine divideS
    ! pairs within this fragment's own atom list -- validated bit-exact
    ! against the dense build by the DCLOCALS diagnostic (CheckLocalSStage1,
    ! below), on real data, before this real wiring was added.
+   ! CFMM (ideas/quick_dnc_100k_audit, 2026-12-19): no longer excluded --
+   ! %s is the pure one-electron overlap matrix, which CFMM's far-field J
+   ! never reads except for one informational setup diagnostic
+   ! (cfmm_report_setup's "order-0 moments vs overlap matrix" line,
+   ! quick_cfmm_module.f90), now itself guarded by allocated(%s). Same
+   ! conclusion already reached for Phase 3 (dcLocalSkipOne) this
+   ! session, applied here after checking %s's own CFMM-module usage
+   ! directly rather than assuming. dcLocalSkipDCOverlap (Phase 6,
+   ! dnc_scf.f90) is aliased to this exact flag, so it is no longer
+   ! excluded under CFMM either -- confirmed invdcoverlap/dcoverlap has
+   ! zero references anywhere in quick_cfmm_module.f90.
    dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
        .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
        .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
-       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.quick_method%sadmo .and. &
        .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
        .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
 
@@ -2629,7 +2719,6 @@ subroutine GatherCompactO(compactO, fragOffsetArr)
   use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC
   use quick_basis_module, only: quick_basis, nbasis
   use quick_calculated_module, only: quick_qm_struct
-  use iso_fortran_env, only: error_unit
   implicit none
 
   double precision, intent(in) :: compactO(*)
@@ -2638,19 +2727,8 @@ subroutine GatherCompactO(compactO, fragOffsetArr)
   integer :: itt, nb, base, jxiao, jtemp2, jxiao2, j, j2, itemp, kstart1, kstart2, li, lj
   double precision, allocatable :: oDelta(:,:)
 
-  ! Part of the compact-O crash trace (see COMPACT_O_TRACE in gpu_common.h).
-  ! On stderr rather than iOutfile deliberately: it keeps these lines out of
-  ! the energy block that runtest extracts from the .out file, which a plain
-  ! print inside this window has broken twice before. This routine is only
-  ! reached when compact-O is active, so no extra gate is needed.
-  write(error_unit,'(a,i0,a,i0)') '[COMPACT-O TRACE] GatherCompactO: entry, np=', np, &
-     ' nbasis=', nbasis
-  flush(error_unit)
-
   allocate(oDelta(nbasis,nbasis))
   oDelta = 0.0d0
-  write(error_unit,'(a)') '[COMPACT-O TRACE] GatherCompactO: oDelta allocated and zeroed'
-  flush(error_unit)
 
   do itt = 1, np
      nb = nBasisDC(itt)
@@ -2676,15 +2754,60 @@ subroutine GatherCompactO(compactO, fragOffsetArr)
      enddo
   enddo
 
-  write(error_unit,'(a)') '[COMPACT-O TRACE] GatherCompactO: scatter loop done'
-  flush(error_unit)
-
   quick_qm_struct%o = quick_qm_struct%o + oDelta
   deallocate(oDelta)
-
-  write(error_unit,'(a)') '[COMPACT-O TRACE] GatherCompactO: folded into o, returning'
-  flush(error_unit)
 end subroutine GatherCompactO
+
+
+!-----------------------------------------------------------------
+! CFMM Option A extension (2026-12-19, ideas/quick_dnc_100k_audit §16):
+! GatherCompactO's mirror image -- compact FROM dense, instead of dense
+! FROM compact. Slices oFar (a throwaway dense scratch array cfmm_jfar
+! wrote this cycle's far-field J into, dnc_scf_operator.f90's
+! dnc_cfmm_far) into compactFar using the identical flat layout/loop
+! convention as GatherCompactO (base + (lj-1)*nb + li, looping every
+! fragment globally -- GPUCompactOSaveBuf's layout covers every
+! fragment on every rank, same as GatherCompactO assumes for
+! GPUCompactOBuf, so this loop is NOT restricted to this rank's own
+! fragments the way OdcsubFromCompact's output-side loop is). SETs
+! (not adds) compactFar, since the caller handles its own MPI
+! reduction and the add onto GPUCompactOSaveBuf separately.
+!-----------------------------------------------------------------
+subroutine ScatterFarFieldToCompact(oFar, compactFar, fragOffsetArr)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC
+  use quick_basis_module, only: quick_basis, nbasis
+  implicit none
+
+  double precision, intent(in) :: oFar(nbasis,nbasis)
+  double precision, intent(out) :: compactFar(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+
+  integer :: itt, nb, base, jxiao, jtemp2, jxiao2, j, j2, itemp, kstart1, kstart2, li, lj
+
+  do itt = 1, np
+     nb = nBasisDC(itt)
+     base = fragOffsetArr(itt-1)
+     kstart1 = 0
+     do jxiao = 1, dcsubn(itt)
+        j = dcsub(itt,jxiao)
+        do itemp = quick_basis%first_basis_function(j), quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2 = 0
+           do jxiao2 = 1, dcsubn(itt)
+              j2 = dcsub(itt,jxiao2)
+              do jtemp2 = quick_basis%first_basis_function(j2), quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp2 - quick_basis%first_basis_function(j2) + 1
+                 compactFar(base + (lj-1)*nb + li) = oFar(itemp,jtemp2)
+              enddo
+              kstart2 = kstart2 + quick_basis%last_basis_function(j2) - &
+                                   quick_basis%first_basis_function(j2) + 1
+           enddo
+        enddo
+        kstart1 = kstart1 + quick_basis%last_basis_function(j) - &
+                             quick_basis%first_basis_function(j) + 1
+     enddo
+  enddo
+end subroutine ScatterFarFieldToCompact
 
 
 !-----------------------------------------------------------------
@@ -3334,16 +3457,19 @@ end subroutine AddTwoElecEnergyFromCompact
 ! (dnc_scf.f90, in place of the ordinary call Odivided).
 !-----------------------------------------------------------------
 subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
-  use quick_divcon_module, only: np, dcsubn, dcsub, ODCSub, nBasisDC, OneDCSub
+  use quick_divcon_module, only: np, dcsubn, dcsub, ODCSub, nBasisDC, OneDCSub, mpi_dc_fragn, mpi_dc_frag
   use quick_basis_module, only: quick_basis, nbasis
   use quick_calculated_module, only: quick_qm_struct
   use quick_method_module, only: quick_method
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
   implicit none
 
   double precision, intent(in) :: compactOSave(*)
   integer, intent(in) :: fragOffsetArr(0:np)
 
-  integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp, li, lj, nb, base, ifrag
+  integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp, li, lj, nb, base, ifrag, myrank
   logical :: dcLocalSkipOne
 
   ! quick_qm_struct%oneElecO is not allocated once DCLOCAL phase 3 is
@@ -3373,8 +3499,27 @@ subroutine OdcsubFromCompact(compactOSave, fragOffsetArr)
   ! per-cycle %o reseed was dropped in favor of a plain copy elsewhere in
   ! this effort).
 
+  ! MPI extension (2026-12-19, ideas/quick_dnc_100k_audit): OneDCSub and
+  ! Odcsub are NOT globally-replicated arrays under MPI -- Onedivided/
+  ! Odivided (this file) only ever fill them for mpi_dc_frag(myrank,:),
+  ! each rank's own local fragment subset, leaving every other fragment's
+  ! slot stale/uninitialized on this rank. A blanket do i=1,np here (as
+  ! this loop used to run, validated only ever under non-MPI where every
+  ! fragment is "local") read that uninitialized OneDCSub for every
+  ! fragment this rank doesn't own, feeding garbage Hcore blocks into
+  ! Odcsub and producing the ~1e21-magnitude "implausible orbital
+  ! energies" seen the first time this path actually ran under MPI
+  ! (job 7540511). Restricted to this rank's own fragments under MPI,
+  ! matching Onedivided/Odivided exactly.
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+  do ifrag=1, mpi_dc_fragn(myrank)
+     i = mpi_dc_frag(myrank, ifrag)
+#else
   do i=1,np
      ifrag=i
+#endif
      nb = nBasisDC(i)
      base = fragOffsetArr(i-1)
      kstart1=0

@@ -477,8 +477,17 @@ contains
                extl(a) = max(extl(a), rl)
                ext(a) = max(ext(a), r)
                pext(p) = max(pext(p), r)
-               s_check = max(s_check, abs(mtmp(1) - quick_qm_struct%s(max(mu,nu),min(mu,nu))))
-               s_max = max(s_max, abs(quick_qm_struct%s(max(mu,nu),min(mu,nu))))
+               ! DCLOCAL phase 2 (ideas/quick_dnc_100k_audit, 2026-12-19):
+               ! quick_qm_struct%s is not allocated once dcLocalSkipS is
+               ! live -- this check is purely informational (feeds only
+               ! cfmm_report_setup's diagnostic print below, nothing that
+               ! affects CFMM's actual far-field computation), so skip it
+               ! rather than exclude DCLOCAL's S-matrix skip from CFMM
+               ! just to protect one report line.
+               if (allocated(quick_qm_struct%s)) then
+                  s_check = max(s_check, abs(mtmp(1) - quick_qm_struct%s(max(mu,nu),min(mu,nu))))
+                  s_max = max(s_max, abs(quick_qm_struct%s(max(mu,nu),min(mu,nu))))
+               endif
             enddo
          enddo
       enddo
@@ -1665,6 +1674,7 @@ contains
 
    subroutine cfmm_report_setup(io)
       use quick_molspec_module, only: natom
+      use quick_calculated_module, only: quick_qm_struct
       integer, intent(in) :: io
       write(io,'(" CFMM SETUP: L = ",i0,", ws = ",f5.2,", eps = ",es8.1, &
            &", far atom pairs = ",i0," of ",i0," (",i0," geometrically far; exchange safety ",a,")", &
@@ -1683,8 +1693,10 @@ contains
       if (cfmm_fmm) write(io,'(" CFMM SETUP: full FMM (CFMM_FMM): ",i0," box-to-box conversions (M2L), ",i0, &
            &" box-to-atom (M2P), ",i0," atom-to-box (P2L), ",i0," direct atom terms (",f0.1," per atom)")') &
            nm2l, nm2p, np2l, cfmm_nint_atom, dble(cfmm_nint_atom)/dble(natom)
-      write(io,'(" CFMM SETUP: order-0 moments vs overlap matrix: max |M0 - S| = ",es10.3, &
-           &"  (max |S| = ",es10.3,")")') s_check, s_max
+      if (allocated(quick_qm_struct%s)) then
+         write(io,'(" CFMM SETUP: order-0 moments vs overlap matrix: max |M0 - S| = ",es10.3, &
+              &"  (max |S| = ",es10.3,")")') s_check, s_max
+      endif
       write(io,'(" CFMM SETUP: AO-pair moments ",a," (",f0.1," MB per process; budget CFMM_MEM = ",i0, &
            &" MB; ",a,"); atoms with far partners ",i0," of ",i0,"; ",i0," MPI process(es)")') &
            trim(merge('stored    ','recomputed',cfmm_store)), mom_mb, nint(mom_budget_mb), trim(store_why), &
