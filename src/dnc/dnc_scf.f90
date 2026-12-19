@@ -101,8 +101,6 @@ subroutine electdiisdc(jscf,ierr)
    integer :: natt, iDataFile
    character(len=80) :: dataFileName = ''
    integer :: myrank, ifrag
-   ! TEMPORARY: checksums for the DBGDC diagnostic below. Delete with it.
-   double precision :: dbg_osum, dbg_odc, dbg_evl
 
    !---------------------------------------------------------------------------
    ! The purpose of this subroutine is to utilize Pulay's accelerated
@@ -772,7 +770,6 @@ endif
 
    call fermiSCF(efermi,jscf,fermi_ok)
 
-   if (master) then
       ! A failed Fermi search past the initial cycles means the density matrix is
       ! not converging onto the right electron count. Stop rather than iterate on
       ! a meaningless density; ALLOW_BAD_SCF overrides, as it does elsewhere.
@@ -782,6 +779,7 @@ endif
          if (allocated(alloperator)) deallocate(alloperator)
          return
       endif
+   if (master) then
 
       ! Now check for convergence. pchange is the max change
       ! and prms is the rms
@@ -1371,7 +1369,7 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
             Kstart2=0
             do jtt2=1,dcsubn(itt)
                Jblockatom=dcsub(itt,jtt2)
-               if(dclogic(itt,jtt,jtt2).eq.0)then
+               if(dclogic(jtt,jtt2,ifrag).eq.0)then
                   if (quick_method%dcLocal) then
                      wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                   else
@@ -1478,12 +1476,6 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    !------------------------------------------------------------------
    etotal = 0.0d0
 
-   do ii=1,nbasis
-      do jj=1,nbasis
-         quick_qm_struct%dense(ii,jj)=0.0d0
-      enddo
-   enddo
-
    !--------------------------------------------
    ! Now Begin to transfer DENSE of subsystem to full system
    ! Puv(a)=2puv*sigma(fb(Ef-ei)*Cui(sub a)*Cvi(sub a)
@@ -1568,10 +1560,42 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
 
    !------------------------------------------------
    ! At this step, now we have Density matrix for subsystems for this cycle
-   ! What we want to do is to transfer them to full-system density matrix
+   ! What we want to do is to transfer them to full-system density matrix,
+   ! and find out how many electrons that density actually holds.
+   !
+   ! The accuracy of this step depends on the Fermi energy under the
+   ! normalization constraint. The count is measured once, from the density
+   ! that was actually assembled, rather than carried over from the factorized
+   ! count that drove the search. The two are the same sum and must agree, so
+   ! taking the verdict from the density means a mistake in the g_K index
+   ! mapping surfaces as a loud "did not converge" below instead of a quietly
+   ! wrong density.
    !------------------------------------------------
+   ! quick_qm_struct%dense is an accumulator below (dense(i,j) = dense(i,j)
+   ! + ...), not a plain assignment, and this reassembly runs every cycle --
+   ! without zeroing it first here it keeps adding onto the previous
+   ! cycle's density instead of replacing it. Upstream's extracted
+   ! dc_assemble_density zeros it internally for the same reason; this
+   ! inline block (kept instead of calling that subroutine -- see the note
+   ! after the dcLocal diagnostic below) needs its own zeroing, which the
+   ! merge silently dropped when it replaced this comment block (confirmed
+   ! 2026-12-19 against a local CPU run: without this, gly6_residue
+   ! converges smoothly to a wrong energy, -1219.6 instead of the
+   ! -1299.501858360 reference, with no warning to flag it).
+   do ii=1,nbasis
+      do jj=1,nbasis
+         quick_qm_struct%dense(ii,jj)=0.0d0
+      enddo
+   enddo
+
    ! Xiao HE reconsider buffer area 07/17/2008
    !
+   ! dclogic is (ndcmax,ndcmax,nfrags): the two subsystem-local atom
+   ! positions first, this rank's fragment slot last (see upstream's
+   ! dc_assemble_density, f85efe9c "parallelize DCLogic" -- confirmed via
+   ! its own allocate(dclogic(ndcmax,ndcmax,nfrags)) and population
+   ! dclogic(jtt,jtt2,ifrag)=1 in inidivcon.f90, merged 2026-12-19). Every
+   ! dclogic read below uses (jtt,jtt2,ifrag), not the old (itt,jtt,jtt2).
 #ifdef MPIV
    do ifrag=1, mpi_dc_fragn(myrank)
       itt = mpi_dc_frag(myrank, ifrag)
@@ -1586,7 +1610,7 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
             Kstart2=0
             do jtt2=1,dcsubn(itt)
                Jblockatom=dcsub(itt,jtt2)
-               if(dclogic(itt,jtt,jtt2).eq.0)then
+               if(dclogic(jtt,jtt2,ifrag).eq.0)then
                   if (quick_method%dcLocal) then
                      wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                   else
@@ -1676,7 +1700,7 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
                Kstart2=0
                do jtt2=1,dcsubn(itt)
                   Jblockatom=dcsub(itt,jtt2)
-                  if(dclogic(itt,jtt,jtt2).eq.0)then
+                  if(dclogic(jtt,jtt2,ifrag).eq.0)then
                      if (quick_method%dcLocal) then
                         wInvOv = SparseInvDCOverlapLookup(Iblockatom,Jblockatom)
                      else
@@ -1739,13 +1763,14 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
          itt_trps = mpi_dc_frag(myrank, ifrag_trps)
 #else
       do itt_trps=1,np
+         ifrag_trps=itt_trps
 #endif
          do jtt_trps=1,dcsubn(itt_trps)
             iblockatom_trps=dcsub(itt_trps,jtt_trps)
             do itemp_trps=quick_basis%first_basis_function(iblockatom_trps),quick_basis%last_basis_function(iblockatom_trps)
                do jtt2_trps=1,dcsubn(itt_trps)
                   jblockatom_trps=dcsub(itt_trps,jtt2_trps)
-                  if (dclogic(itt_trps,jtt_trps,jtt2_trps).eq.0) then
+                  if (dclogic(jtt_trps,jtt2_trps,ifrag_trps).eq.0) then
                      do jtemp_trps=quick_basis%first_basis_function(jblockatom_trps),quick_basis%last_basis_function(jblockatom_trps)
                         covered_trps(itemp_trps,jtemp_trps) = .true.
                      enddo
@@ -1804,6 +1829,11 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
       call CheckCompactDenseStage1(GPUFragOffset)
    endif
 #endif
+   ! Not using upstream's extracted dc_assemble_density(temp) here: it
+   ! reads invdcoverlap directly (no SparseInvDCOverlapLookup, Phase 1)
+   ! and unconditionally reads quick_qm_struct%s (incompatible with the
+   ! S-skip above, Phase 2, where %s is never allocated). Kept as its own
+   ! subroutine below for any future caller that doesn't need either.
 
    diff = abs(temp - elecs)
    fermidone = (diff < etoler)
@@ -1838,3 +1868,109 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    endif
 
 end subroutine fermiSCF
+
+!-----------------------------------------------------------------------!
+! dc_assemble_density                                                    !
+!                                                                       !
+! Build the global density from the per-subsystem densities:            !
+!                                                                       !
+!   dense(u,v) = sum_K invdcoverlap(atom_u,atom_v) * Pdcsub(u_K,v_K,K)  !
+!                                                                       !
+! invdcoverlap is a partition of unity -- the weights over the           !
+! subsystems covering a given pair sum to 1 -- so this reconstructs the  !
+! density rather than rescaling it. Pairs whose atoms share no subsystem,!
+! or whose block is masked by dclogic, are covered by no term at all and !
+! are dropped. That truncation IS the divide and conquer approximation,  !
+! not an artifact of this routine.                                       !
+!                                                                       !
+! Extracted from fermiSCF so the same assembly can serve a density that  !
+! did not come from a Fermi level search -- specifically the            !
+! subsystem-local MFCC guess (MFCCDC), which fills Pdcsub directly.      !
+! fermiSCF's behaviour is unchanged by the extraction.                   !
+!                                                                       !
+! nelec_recovered returns trace(DS) of the assembled density. Callers    !
+! compare it against the expected electron count; it is the one number   !
+! that catches an index-mapping mistake anywhere above.                  !
+!_______________________________________________________________________!
+
+subroutine dc_assemble_density(nelec_recovered)
+   use quick_divcon_module, only: np, dcsubn, dcsub, DCLogic, invDCOverlap, &
+                                   PDCSub, mpi_dc_fragn, mpi_dc_frag
+   use quick_basis_module, only: quick_basis, nbasis
+   use quick_calculated_module, only: quick_qm_struct
+   use quick_mpi_module, only: bMPI
+#if defined(MPIV)
+   use quick_mpi_module, only: quick_comm, quick_comm_rank, quick_mpi_error
+   use mpi
+#endif
+   implicit none
+
+   double precision, intent(out) :: nelec_recovered
+
+   integer :: i, j, ii, jj, itt, ifrag, jtt, jtt2, itemp, jtemp
+   integer :: iblockatom, jblockatom, kstart1, kstart2, myrank
+#if defined(MPIV)
+   integer :: ierror
+#endif
+
+   myrank = 0
+#ifdef MPIV
+   if (bMPI) myrank = quick_comm_rank
+#endif
+
+   do ii=1,nbasis
+      do jj=1,nbasis
+         quick_qm_struct%dense(ii,jj)=0.0d0
+      enddo
+   enddo
+
+   ! Xiao HE reconsider buffer area 07/17/2008
+#ifdef MPIV
+   do ifrag=1, mpi_dc_fragn(myrank)
+      itt = mpi_dc_frag(myrank, ifrag)
+#else
+   do itt=1,np
+      ifrag=itt
+#endif
+      Kstart1=0
+      do jtt=1,dcsubn(itt)
+         Iblockatom=dcsub(itt,jtt)
+         do itemp=quick_basis%first_basis_function(Iblockatom),quick_basis%last_basis_function(Iblockatom)
+            Kstart2=0
+            do jtt2=1,dcsubn(itt)
+               Jblockatom=dcsub(itt,jtt2)
+               ! dclogic is (ndcmax,ndcmax,nfrags): the two subsystem-local atom
+               ! positions first, this rank's fragment slot last. This read was
+               ! left at the old (itt,jtt,jtt2) order when the routine was
+               ! extracted out of fermiSCF, which is neither the right elements
+               ! nor in bounds -- itt runs to np against a first extent of
+               ! ndcmax, and jtt2 runs to dcsubn(itt) against a third extent of
+               ! nfrags. Every other reader already says (jtt,jtt2,ifrag).
+               if(dclogic(jtt,jtt2,ifrag).eq.0)then
+                  do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
+                     quick_qm_struct%dense(itemp,jtemp)= quick_qm_struct%dense(itemp,jtemp)+ &
+                           invdcoverlap(Iblockatom,Jblockatom)* &
+                           Pdcsub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
+                           Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1,ifrag)
+                  enddo
+               endif
+               Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
+            enddo
+         enddo
+         Kstart1=Kstart1+quick_basis%last_basis_function(Iblockatom)-quick_basis%first_basis_function(Iblockatom)+1
+      enddo
+   enddo
+#ifdef MPIV
+   if (bMPI) then
+     call MPI_ALLREDUCE(MPI_IN_PLACE, quick_qm_struct%dense, nbasis*nbasis, mpi_double_precision, MPI_SUM, quick_comm, IERROR)
+   endif
+#endif
+
+   nelec_recovered = 0.0d0
+   do i=1,nbasis
+      do j=1,nbasis
+         nelec_recovered = nelec_recovered + quick_qm_struct%dense(j,i)*quick_qm_struct%s(j,i)
+      enddo
+   enddo
+
+end subroutine dc_assemble_density

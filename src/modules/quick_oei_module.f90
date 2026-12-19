@@ -141,7 +141,7 @@ contains
                     Kstart2=0
                     do jtt2=1,dcsubn(itt)
                        Jblockatom=dcsub(itt,jtt2)
-                       if(DCLogic(itt,jtt,jtt2).eq.0)then
+                       if(DCLogic(jtt,jtt2,ifrag).eq.0)then
                           do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                              tempOneE(itemp,jtemp) = tempOneE(itemp,jtemp) + &
                                    invOneEOverlap(Iblockatom,Jblockatom)* &
@@ -420,7 +420,7 @@ subroutine get1e(deltaO)
                   gIb=dcsub(gtt,gjtt)
                   do gjtt2=1,dcsubn(gtt)
                      gJb=dcsub(gtt,gjtt2)
-                     if (DCLogic(gtt,gjtt,gjtt2).eq.0) then
+                     if (DCLogic(gjtt,gjtt2,gtt).eq.0) then
                         do gi=quick_basis%first_basis_function(gIb),quick_basis%last_basis_function(gIb)
                            do gj=quick_basis%first_basis_function(gJb),quick_basis%last_basis_function(gJb)
                               gapCovered(gi,gj) = .true.
@@ -504,7 +504,7 @@ subroutine get1e(deltaO)
                         Kstart2=0
                         do jtt2=1,dcsubn(itt)
                            Jblockatom=dcsub(itt,jtt2)
-                           if(DCLogic(itt,jtt,jtt2).eq.0)then
+                           if(DCLogic(jtt,jtt2,ifrag).eq.0)then
                               do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                                  quick_qm_struct%o(itemp,jtemp) = &
                                        OneDCSub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
@@ -735,7 +735,7 @@ subroutine get1e(deltaO)
                       Kstart2=0
                       do jtt2=1,dcsubn(itt)
                          Jblockatom=dcsub(itt,jtt2)
-                         if(DCLogic(itt,jtt,jtt2).eq.0)then
+                         if(DCLogic(jtt,jtt2,ifrag).eq.0)then
                             do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                                quick_qm_struct%o(itemp,jtemp) = quick_qm_struct%o(itemp,jtemp) + &
                                      invOneEOverlap(Iblockatom,Jblockatom)* &
