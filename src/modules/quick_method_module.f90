@@ -93,6 +93,11 @@ module quick_method_module
         logical :: DIVCON = .false.    ! Div&Con
         logical :: DCMP2only = .false. ! Canonical HF and Div&Con for MP2 only
         logical :: gpuOnTheFly = .false. ! GPU on-the-fly AB/P/Xcoeff recompute for DnC (see quick_basis_module's gpu_eri_onthefly); opt-in, DnC-only
+        logical :: dcLocalFock = .false. ! Track B.1 (ideas/quick_dnc_100k_audit's §14.6-14.8): gates CheckLocalFockStage1/2 (inidivcon.f90), the fragment-local Fock-O validation checks. Read-only diagnostics so far -- not yet wired to a real behavior change (never materializing dense %o). DnC-only.
+        logical :: dcLocalH1e = .false. ! Track B.2 (ideas/quick_dnc_100k_audit's Track B.2): gates the fragment-local oneElecO (H_core) validation checks, parallel to dcLocalFock but for the one-electron operator instead of the two-electron Fock build. Read-only diagnostic so far -- not yet wired to a real behavior change (never materializing dense oneElecO). DnC-only.
+        logical :: dcLocal = .false. ! ideas/quick_dnc_100k_audit: the first REAL (behavior-changing, not diagnostic-only) step of the fragment-local rewrite. Phase 1 (X): under DivCon+densdiis+single-point (see allocate_quick_qm_struct_fullx, quick_calculated_module.f90), skips allocating quick_qm_struct%x/%vec/%oldvec/%E/%oldvecb/%Eb entirely -- confirmed unused for this path (DivideX builds XDCSub directly from SMatrixDCSub, never reading %x). %co/%cob stay allocated: they are broadcast every SCF cycle (dnc_scf.f90/dnc_uscf.f90) regardless of whether DnC ever fills them with anything real. Later phases extend this same keyword to S, oneElecO, O, and P. DnC-only.
+        logical :: dcLocalS = .false. ! Track B phase 2 (S) diagnostic (ideas/quick_dnc_100k_audit): gates CheckLocalSStage1 (inidivcon.f90), which recomputes each fragment's local overlap block directly (same formula as fullx/quick_overlap_module.f90, restricted to within-fragment pairs) and diffs it against the existing dense quick_qm_struct%s. Read-only -- does not yet skip fullx's dense %s build or change divideS's extraction (that is the later real DCLOCAL wiring, once this is validated). DnC-only.
+        logical :: dcLocalP = .false. ! Track B phase 2 (S) prerequisite diagnostic (ideas/quick_dnc_100k_audit): the real S-skip needs fermiSCF's per-cycle Tr(P.S) Fermi-level acceptance check (dnc_scf.f90, not a one-time debug trace -- see its own comment there) to also go fragment-local, which requires quick_qm_struct%dense to hold no mass outside the pairs the per-cycle density reassembly scatter actually covers. Gates a diagnostic in fermiSCF that recomputes Tr(P.S) restricted to that covered set and compares against the existing dense result, and separately reports the largest |dense| value found outside it. Read-only -- does not yet skip the dense Tr(P.S) computation itself. DnC-only.
         integer :: ifragbasis = 1      ! =2.residue basis,=1.atom basis(DEFUALT),=3 non-h atom basis
 
         ! this part is Div&Con options
@@ -338,6 +343,21 @@ module quick_method_module
             call MPI_BCAST(self%DNCRB,1,mpi_double_precision,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%DNCRB2,1,mpi_double_precision,0,quick_comm,quick_mpi_error)
             call MPI_BCAST(self%MFCCCUT,1,mpi_double_precision,0,quick_comm,quick_mpi_error)
+
+            ! DCLOCAL family (ideas/quick_dnc_100k_audit): added to the type
+            ! and to keyword parsing (read_job_and_atom.f90's master-only
+            ! block) across earlier sessions, but never added here, so every
+            ! non-master rank silently kept these at their .false. default
+            ! forever -- found via an MPI_Bcast size-mismatch crash under
+            ! genuine multi-rank MPI (the real S/oneElecO skip gates read
+            ! dcLocal, so master would skip a broadcast its non-master ranks
+            ! still tried to receive). None of this family had ever been
+            ! run under true multi-rank MPI before that crash surfaced it.
+            call MPI_BCAST(self%dcLocal,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%dcLocalS,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%dcLocalP,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%dcLocalFock,1,mpi_logical,0,quick_comm,quick_mpi_error)
+            call MPI_BCAST(self%dcLocalH1e,1,mpi_logical,0,quick_comm,quick_mpi_error)
 
             !mpi variables for libxc implementation
             call MPI_BCAST(self%uselibxc,1,mpi_logical,0,quick_comm,quick_mpi_error)
@@ -858,6 +878,21 @@ module quick_method_module
             if (found_keyword(keyWD,'NODIRECT'))      self%NODIRECT=.true.
 
             if (found_keyword(keyWD,'GPUONTHEFLY')) self%gpuOnTheFly=.true.
+
+            ! Not yet wired to a real behavior change -- see dcLocalFock's declaration comment.
+            if (found_keyword(keyWD,'DCLOCALFOCK')) self%dcLocalFock=.true.
+
+            ! Not yet wired to a real behavior change -- see dcLocalH1e's declaration comment.
+            if (found_keyword(keyWD,'DCLOCALH1E')) self%dcLocalH1e=.true.
+
+            ! Real behavior change (phase 1: X) -- see dcLocal's declaration comment.
+            if (found_keyword(keyWD,'DCLOCAL')) self%dcLocal=.true.
+
+            ! Not yet wired to a real behavior change -- see dcLocalS's declaration comment.
+            if (found_keyword(keyWD,'DCLOCALS')) self%dcLocalS=.true.
+
+            ! Not yet wired to a real behavior change -- see dcLocalP's declaration comment.
+            if (found_keyword(keyWD,'DCLOCALP')) self%dcLocalP=.true.
 
             if (found_keyword(keywd,'DIVCON')) then
                 self%divcon = .true.

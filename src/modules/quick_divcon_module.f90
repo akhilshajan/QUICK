@@ -53,6 +53,18 @@ module quick_divcon_module
     integer, dimension(:), allocatable :: kShellS,kShellF
     integer, dimension(:,:,:), allocatable :: DCLogic
     double precision, dimension(:,:), allocatable :: invDCOverlap
+    ! DCLOCAL phase 3 (oneElecO) (ideas/quick_dnc_100k_audit): invDCOverlap
+    ! is 1/DCOverlap, where DCOverlap counts a fragment's CORE-CORE *and*
+    ! core-buffer occurrences of an atom pair -- the right normalization
+    ! for density reassembly, which is defined as that weighted sum, not an
+    ! identity being reconstructed. The %o reseed scatter below only sums
+    ! DCLogic==0 (core-core) occurrences, a smaller count, so invDCOverlap
+    ! under-weights it. oneElecO/Hcore, unlike density, has one true dense
+    ! value (fixed at the one-time build), and every DCLogic==0 fragment's
+    ! OneDCSub copy of it is identical -- so reconstructing it exactly needs
+    ! weights that sum to 1 over exactly the DCLogic==0 occurrences summed,
+    ! which is what this array holds (see BuildOneEWeight, inidivcon.f90).
+    double precision, dimension(:,:), allocatable :: invOneEOverlap
     double precision, dimension(:,:,:), allocatable :: ODCSub,PDCSub,XDCSub,SMatrixDCSub, &
                                                        coDCSub,PDCSubtran,coDCSubtran,OneDCSub
     double precision, dimension(:,:), allocatable :: ODCSubtemp,VECtemp

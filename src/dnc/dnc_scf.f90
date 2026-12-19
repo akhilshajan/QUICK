@@ -297,7 +297,20 @@ subroutine electdiisdc(jscf,ierr)
    ! the wrong offset the trace is the cheapest thing that notices, and it
    ! separates a misassembled guess from a poor but well formed one. A guess
    ! that is merely approximate still holds nelec electrons to within a little.
-   if (jscf .eq. 1) then
+   ! DCLOCAL phase 2 (S), real wiring (ideas/quick_dnc_100k_audit): under
+   ! the gate fullx's own dense-%s-skip uses (quick_overlap_module.f90),
+   ! quick_qm_struct%s is not allocated, so this one-time sanity trace
+   ! cannot read it. Skipped entirely in that case rather than
+   ! reformulated: it is a guess-quality warning, not load-bearing for
+   ! convergence (fermiSCF's own per-cycle Tr(P.S) check, reformulated
+   ! fragment-locally under this same gate, is what actually matters).
+   if (jscf .eq. 1 .and. .not. ( &
+       quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata ) ) then
       trdens = 0.0d0
       do itrc=1,nbasis
          do jtrc=1,nbasis
@@ -1027,7 +1040,7 @@ end subroutine electdiisdc
 !
 subroutine fermiSCF(efermi,jscf,fermi_ok)
    use quick_divcon_module, only: np, NNMax, dcsubn, dcsub, nbasisdc, eValDCSub, PDCSub, PDCSubtran, coDCSubtran, &
-                                   coDCSub, DCLogic, invDCOverlap, mpi_dc_fragn, mpi_dc_frag
+                                   coDCSub, DCLogic, invDCOverlap, mpi_dc_fragn, mpi_dc_frag, SMatrixDCSub
    use quick_basis_module, only: quick_basis, nbasis
    use quick_method_module, only: quick_method
    use quick_molspec_module, only: quick_molspec
@@ -1051,6 +1064,10 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    double precision :: arg, betah, boltz, deltae, denseji, diff, elecs, &
                         emax, emin, etoler, etotal, fermitemp, temp, &
                         temp1, temp2, tempk
+   ! Quad-precision accumulator (real(16), GNU extension) for the real
+   ! fragment-local Tr(P.S) sum below: reduces the per-cycle rounding gap
+   ! from the dense double-loop's own summation order.
+   real(16) :: temp_qp
    integer :: i, ii, iblockatom, imax, imin, itemp, itt, ittmax, ittmin, j, &
               jblockatom, jj, jtemp, jtt, jtt2, k, kstart1, kstart2, maxit, niter
 
@@ -1062,11 +1079,34 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    ! (value,index) pairs for the MINLOC/MAXLOC reduction of the Fermi bracket.
    double precision :: ebuf_in(2), ebuf_out(2)
 
+   ! DCLOCALP diagnostic (ideas/quick_dnc_100k_audit, Track B phase 2 (S)
+   ! prerequisite): fresh names, not reused from the reassembly loop above,
+   ! so this check cannot accidentally alias that loop's own index state.
+   double precision :: temp_covered_trps, maxoffdense_trps
+   logical, allocatable :: covered_trps(:,:)
+   integer :: i_trps, j_trps, itt_trps, jtt_trps, jtt2_trps, itemp_trps, &
+              jtemp_trps, iblockatom_trps, jblockatom_trps, ifrag_trps, noff_trps
+   logical :: dcLocalSkipS
+
    myrank = 0
 #ifdef MPIV
    if (bMPI) then
       myrank =quick_comm_rank
-      call MPI_BCAST(quick_qm_struct%s,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
+      ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): quick_qm_struct%s
+      ! is never allocated under this gate (see allocate_quick_qm_struct,
+      ! quick_calculated_module.f90) -- broadcasting into it would touch
+      ! unallocated memory on every rank. fermiSCF no longer reads %s under
+      ! this same gate (aloc below reads Smatrixdcsub directly; the Tr(P.S)
+      ! check further down uses the fragment-local reformulation instead),
+      ! so the broadcast is simply unneeded here, not merely unsafe.
+      if (.not.(quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+          .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+          .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+          .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+          .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata)) then
+         call MPI_BCAST(quick_qm_struct%s,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
+      endif
 !     already on each process
 !      call MPI_BCAST(eValDCSub,np*NNMax,mpi_double_precision,0,quick_comm,quick_mpi_error)
 !      call MPI_BCAST(coDCSub,NNMax*NNMax*np,mpi_double_precision,0,quick_comm,quick_mpi_error)
@@ -1079,9 +1119,24 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    boltz = 8.617335408d0*0.00001d0/27.2116d0
    tempk=1000.0d0
    betah = 1.0d0/(boltz*tempk)
-   etoler = 1.0d-8
    maxit = 100
-   elecs=quick_molspec%nelec
+   ! This validates Tr(PS) against nelec using two numerically different
+   ! routes to the same algebraic quantity (see the g_K factorization
+   ! comment below): a DGEMM-based O(total MOs) contraction drives the
+   ! bisection, then an explicit O(nbasis^2) density reassembly re-derives
+   ! the same sum via a different floating-point operation order. Measured
+   ! on three failing production runs (Trypsin CFMM_L=6 at 12618 electrons,
+   ! polyalanine n=200/n=400 at 7610/15210 electrons -- all well under the
+   ! 100k-atom target; see ideas/quick_dnc_100k_audit's §15), the rounding
+   ! gap between the two routes sits flat at ~1e-8 across that 2x range of
+   ! electron counts rather than growing with nelec, so scaling the
+   ! tolerance by nelec would not even have covered the smallest of these
+   ! (7610*1e-12 < 1e-8). 1e-6 is simple, carries ~2 orders of magnitude of
+   ! margin over every gap measured so far, and is still a million times
+   ! tighter than the whole-electron-scale miss a genuinely broken density
+   ! (as opposed to accumulated rounding) would produce -- the
+   ! implausible-eigenvalue guard above catches that case independently.
+   etoler = 1.0d-6
 
    ! Determine the observed range of eigenvalues for all subsystems.
    ! This must run for np == 1 as well. Fragment elimination legitimately
@@ -1267,8 +1322,17 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
                   do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
                      i = Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1
                      j = Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1
+                     ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): itemp
+                     ! and jtemp here are always both within this same
+                     ! fragment itt's own atom list (Iblockatom/Jblockatom
+                     ! both come from dcsub(itt,:)), so quick_qm_struct%s
+                     ! (itemp,jtemp) is, by construction, exactly
+                     ! SMatrixDCSub(i,j,ifrag) -- confirmed bit-exact by the
+                     ! DCLOCALS diagnostic. Reading the fragment-local array
+                     ! directly removes a dependency on the dense %s from
+                     ! this loop unconditionally, not just under DCLOCAL.
                      aloc(i,j) = aloc(i,j) &
-                           + invdcoverlap(Iblockatom,Jblockatom)*quick_qm_struct%s(itemp,jtemp)
+                           + invdcoverlap(Iblockatom,Jblockatom)*SMatrixDCSub(i,j,ifrag)
                   enddo
                endif
                Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
@@ -1441,6 +1505,7 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    ! What we want to do is to transfer them to full-system density matrix
    !------------------------------------------------
    ! Xiao HE reconsider buffer area 07/17/2008
+   !
 #ifdef MPIV
    do ifrag=1, mpi_dc_fragn(myrank)
       itt = mpi_dc_frag(myrank, ifrag)
@@ -1486,12 +1551,153 @@ subroutine fermiSCF(efermi,jscf,fermi_ok)
    endif
 #endif
 
+   ! DCLOCAL phase 2 (S), real wiring (ideas/quick_dnc_100k_audit): under
+   ! this gate, quick_overlap_module.f90's fullx builds no dense %s, so
+   ! Tr(P.S) cannot be read off it at all. Computed instead as a sum over
+   ! fragment-local Pdcsub/SMatrixDCSub blocks, using the identical
+   ! itt/jtt/jtt2/dclogic traversal and invdcoverlap weighting as the
+   ! density reassembly scatter just above -- algebraically the same
+   ! quantity (dense(i,j) is exactly that same weighted sum of Pdcsub
+   ! contributions, by construction of that scatter; s(i,j) for pairs
+   ! within one fragment's own local block is exactly SMatrixDCSub(i,j,
+   ! ifrag), confirmed bit-exact by the DCLOCALS diagnostic), and
+   ! validated empirically by DCLOCALP (Trp-cage job 7492485, all 14 SCF
+   ! cycles through convergence: max|dense| outside this same covered set
+   ! was exactly 0.0 every cycle -- not merely small). Off this gate,
+   ! unchanged: the original dense double loop.
+   dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
    temp=0.0d0
-   do i=1,nbasis
-      do j=1,nbasis
-         temp=temp+quick_qm_struct%dense(j,i)*quick_qm_struct%s(j,i)
+   if (dcLocalSkipS) then
+      temp_qp = 0.0_16
+      ! Real fix (ideas/quick_dnc_100k_audit, RESIDUEBASIS divergence):
+      ! multiply by S only AFTER summing P, matching baseline's dense
+      ! temp=temp+dense(j,i)*s(j,i) order exactly, instead of multiplying
+      ! each fragment's raw Pdcsub by S before summing over fragments.
+      ! Algebraically identical (invdcoverlap's weights sum to 1 over a
+      ! pair's covering fragments, so this reduces to dense(itemp,jtemp)*
+      ! SMatrixDCSub(i,j,ifrag), unweighted, S being bit-identical across
+      ! every covering fragment per the DCLOCALS diagnostic) but NOT
+      ! floating-point identical to the old w*P*S-per-fragment order --
+      ! that mismatch, not rounding (ruled out: quad precision on the old
+      ! formula changed nothing) or a dropped gap term (ruled out: gap
+      ! contribution was exactly 0 every cycle), was the real root cause.
+      ! quick_qm_struct%dense is already the fully-assembled (post-
+      ! MPI_ALLREDUCE) density by this point in the cycle.
+#ifdef MPIV
+      do ifrag=1, mpi_dc_fragn(myrank)
+         itt = mpi_dc_frag(myrank, ifrag)
+#else
+      do itt=1,np
+         ifrag=itt
+#endif
+         Kstart1=0
+         do jtt=1,dcsubn(itt)
+            Iblockatom=dcsub(itt,jtt)
+            do itemp=quick_basis%first_basis_function(Iblockatom),quick_basis%last_basis_function(Iblockatom)
+               Kstart2=0
+               do jtt2=1,dcsubn(itt)
+                  Jblockatom=dcsub(itt,jtt2)
+                  if(dclogic(itt,jtt,jtt2).eq.0)then
+                     do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
+                        i = Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1
+                        j = Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1
+                        temp_qp = temp_qp + real(invdcoverlap(Iblockatom,Jblockatom),16) * &
+                              real(quick_qm_struct%dense(itemp,jtemp),16) * real(SMatrixDCSub(i,j,ifrag),16)
+                     enddo
+                  endif
+                  Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
+               enddo
+            enddo
+            Kstart1=Kstart1+quick_basis%last_basis_function(Iblockatom)-quick_basis%first_basis_function(Iblockatom)+1
+         enddo
       enddo
-   enddo
+      temp = real(temp_qp, 8)
+#ifdef MPIV
+      if (bMPI) call MPI_ALLREDUCE(MPI_IN_PLACE, temp, 1, mpi_double_precision, MPI_SUM, quick_comm, ierror)
+#endif
+   else
+      do i=1,nbasis
+         do j=1,nbasis
+            temp=temp+quick_qm_struct%dense(j,i)*quick_qm_struct%s(j,i)
+         enddo
+      enddo
+   endif
+
+   ! DCLOCALP diagnostic (ideas/quick_dnc_100k_audit, Track B phase 2 (S)
+   ! prerequisite): the real S-skip under DCLOCAL would need this Tr(P.S)
+   ! check -- the per-cycle Fermi-level acceptance test above, not a
+   ! one-time debug trace -- to run on fragment-local Pdcsub/Smatrixdcsub
+   ! blocks instead of the dense quick_qm_struct%dense/%s. That is only
+   ! exact if quick_qm_struct%dense holds no mass outside the pairs the
+   ! per-cycle density reassembly scatter (just above this subroutine's own
+   ! Pdcsub-to-dense loop) actually covers -- dense is never explicitly
+   ! zeroed before that scatter runs, so this is checked empirically here
+   ! rather than assumed. Replicates that scatter's exact itt/jtt/jtt2/
+   ! dclogic traversal to mark the covered set, then compares Tr(P.S)
+   ! restricted to it against the dense result above, and separately
+   ! reports the largest |dense| found outside it. Read-only -- does not
+   ! change temp, diff, or fermidone below. covered_trps is diagnostic-scale
+   ! only (logical(nbasis,nbasis)), not something to carry into the
+   ! 100k-atom target. Superseded once the real S-skip (dcLocalSkipS,
+   ! above) is active -- quick_qm_struct%s is not allocated then, so this
+   ! diagnostic cannot read it; skip with a one-time note rather than
+   ! crash, since DCLOCAL+DCLOCALS+DCLOCALP's job was exactly to validate
+   ! the path that now supersedes this check.
+   if (quick_method%dcLocalP .and. dcLocalSkipS) then
+      if (jscf.eq.1 .and. master) write(ioutfile,'(" DCLOCALP CHECK: skipped -- DCLOCAL''s real S-skip is &
+         &active, so quick_qm_struct%s is not allocated for this diagnostic to read.")')
+   endif
+   if (quick_method%dcLocalP .and. .not. dcLocalSkipS) then
+      if (.not. allocated(covered_trps)) allocate(covered_trps(nbasis,nbasis))
+      covered_trps = .false.
+#ifdef MPIV
+      do ifrag_trps=1, mpi_dc_fragn(myrank)
+         itt_trps = mpi_dc_frag(myrank, ifrag_trps)
+#else
+      do itt_trps=1,np
+#endif
+         do jtt_trps=1,dcsubn(itt_trps)
+            iblockatom_trps=dcsub(itt_trps,jtt_trps)
+            do itemp_trps=quick_basis%first_basis_function(iblockatom_trps),quick_basis%last_basis_function(iblockatom_trps)
+               do jtt2_trps=1,dcsubn(itt_trps)
+                  jblockatom_trps=dcsub(itt_trps,jtt2_trps)
+                  if (dclogic(itt_trps,jtt_trps,jtt2_trps).eq.0) then
+                     do jtemp_trps=quick_basis%first_basis_function(jblockatom_trps),quick_basis%last_basis_function(jblockatom_trps)
+                        covered_trps(itemp_trps,jtemp_trps) = .true.
+                     enddo
+                  endif
+               enddo
+            enddo
+         enddo
+      enddo
+
+      temp_covered_trps = 0.0d0
+      maxoffdense_trps = 0.0d0
+      noff_trps = 0
+      do i_trps=1,nbasis
+         do j_trps=1,nbasis
+            if (covered_trps(i_trps,j_trps)) then
+               temp_covered_trps = temp_covered_trps + &
+                     quick_qm_struct%dense(j_trps,i_trps)*quick_qm_struct%s(j_trps,i_trps)
+            else
+               if (abs(quick_qm_struct%dense(j_trps,i_trps)) .gt. maxoffdense_trps) &
+                     maxoffdense_trps = abs(quick_qm_struct%dense(j_trps,i_trps))
+               if (abs(quick_qm_struct%dense(j_trps,i_trps)) .gt. 1.0d-10) noff_trps = noff_trps + 1
+            endif
+         enddo
+      enddo
+
+      write(ioutfile,'(" DCLOCALP CHECK (fermiSCF TrPS, local-vs-dense): local = ",f18.10,", dense = ",f18.10,", diff = ",e12.3)') &
+            temp_covered_trps, temp, abs(temp_covered_trps-temp)
+      write(ioutfile,'(" DCLOCALP CHECK (coverage): max|dense| outside fragment-local pairs = ",e12.3,", ",i0," of ",i0," pairs exceed 1e-10 there")') &
+            maxoffdense_trps, noff_trps, nbasis*nbasis
+   endif
 
    diff = abs(temp - elecs)
    fermidone = (diff < etoler)

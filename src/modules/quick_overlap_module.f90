@@ -188,50 +188,89 @@ subroutine fullx
    integer g_count,ii,jj,kk
    double precision a,b,Ax,Ay,Az,Bx,By,Bz
 
+   ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): same conditions as
+   ! phase 1 (X) below, plus excluding CFMM (its own s_check validation's
+   ! dependence on dense %s is not yet confirmed one-time-only -- see the
+   ! audit) and SADMO/MFCCPURE (both read the full dense %s/%dense directly
+   ! in getEnergy.f90, at real-molecule scale, within this same call --
+   ! unlike plain SAD guess, which runs its own per-atom sub-calculation
+   ! with DivCon temporarily off and never reaches this gate). Under this
+   ! gate, skip building the dense %s entirely: DivideS (inidivcon.f90)
+   ! computes Smatrixdcsub directly instead, via the identical formula/
+   ! operation order used below, restricted to within-fragment pairs --
+   ! validated bit-exact against this exact build by the DCLOCALS
+   ! diagnostic (Trp-cage, 665329 fragment-local pairs, max|diff|=0).
+   ! Also excludes unrst (dnc_uscf.f90's parallel UHF driver has its own
+   ! aloc/Tr(P.S)/trdens reads of %s, not yet converted), dipole (dipole.f90
+   ! reads the full dense %s directly), and writeqmdata (wrtQMData.f90
+   ! exports %s unconditionally) -- all real readers of %s this session
+   ! did not touch, so this gate stays off rather than risk a crash on an
+   ! unallocated array when any of them is combined with DCLOCAL.
+   logical :: dcLocalSkipS
+   dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
    RECORD_TIME(timer_begin%T1eS)
 
-   call allocfullx(quick_scratch,nbasis)
+   if (.not. dcLocalSkipS) then
 
-   do Ibas=1,nbasis
-      ii = itype(1,Ibas)
-      jj = itype(2,Ibas)
-      kk = itype(3,Ibas)
+      call allocfullx(quick_scratch,nbasis)
 
-      Bx = xyz(1,quick_basis%ncenter(Ibas))
-      By = xyz(2,quick_basis%ncenter(Ibas))
-      Bz = xyz(3,quick_basis%ncenter(Ibas))
+      do Ibas=1,nbasis
+         ii = itype(1,Ibas)
+         jj = itype(2,Ibas)
+         kk = itype(3,Ibas)
 
-      do Jbas=Ibas,nbasis
-         i = itype(1,Jbas)
-         j = itype(2,Jbas)
-         k = itype(3,Jbas)
-         g_count = i+ii+j+jj+k+kk
+         Bx = xyz(1,quick_basis%ncenter(Ibas))
+         By = xyz(2,quick_basis%ncenter(Ibas))
+         Bz = xyz(3,quick_basis%ncenter(Ibas))
 
-         Ax = xyz(1,quick_basis%ncenter(Jbas))
-         Ay = xyz(2,quick_basis%ncenter(Jbas))
-         Az = xyz(3,quick_basis%ncenter(Jbas))
+         do Jbas=Ibas,nbasis
+            i = itype(1,Jbas)
+            j = itype(2,Jbas)
+            k = itype(3,Jbas)
+            g_count = i+ii+j+jj+k+kk
 
-         SJI =0.d0
-         do Icon=1,ncontract(ibas)
-            b = aexp(Icon,Ibas)
-            do Jcon=1,ncontract(jbas)
-               a = aexp(Jcon,Jbas)
-               call gpt(a,b,Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_count,g_table)
+            Ax = xyz(1,quick_basis%ncenter(Jbas))
+            Ay = xyz(2,quick_basis%ncenter(Jbas))
+            Az = xyz(3,quick_basis%ncenter(Jbas))
 
-               SJI =SJI + &
-                     dcoeff(Jcon,Jbas)*dcoeff(Icon,Ibas) &
-                     *overlap(a,b, i,j,k,ii,jj,kk, &
-                     Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_table)
+            SJI =0.d0
+            do Icon=1,ncontract(ibas)
+               b = aexp(Icon,Ibas)
+               do Jcon=1,ncontract(jbas)
+                  a = aexp(Jcon,Jbas)
+                  call gpt(a,b,Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_count,g_table)
+
+                  SJI =SJI + &
+                        dcoeff(Jcon,Jbas)*dcoeff(Icon,Ibas) &
+                        *overlap(a,b, i,j,k,ii,jj,kk, &
+                        Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_table)
+               enddo
             enddo
+            quick_qm_struct%s(Jbas,Ibas) = SJI
          enddo
-         quick_qm_struct%s(Jbas,Ibas) = SJI
       enddo
-   enddo
+
+      call copySym(quick_qm_struct%s, nbasis)
+
+   else
+      if (master) then
+         write(ioutfile,'(a)')
+         write(ioutfile,'(" @ DEBUG [DnC+DENSDIIS, single-point]: fullX dense overlap build SKIPPED &
+            &(per-fragment DivideS computes Smatrixdcsub directly, see inidivcon.f90)")')
+         write(ioutfile,'("   nbasis=",i0,"; a dense (nbasis,nbasis) overlap matrix here would have needed ~",f10.3," GB")') &
+            nbasis, dble(nbasis)*dble(nbasis)*8.0d0/1024.0d0**3
+         call flush(ioutfile)
+      endif
+   endif
 
    RECORD_TIME(timer_end%T1eS)
    timer_cumer%T1eS = timer_cumer%T1eS + timer_end%T1eS - timer_begin%T1eS
-
-   call copySym(quick_qm_struct%s, nbasis)
 
    ! Divide-and-conquer builds its own per-fragment X from per-fragment S
    ! submatrices (DivideS/DivideX in inidivcon.f90, each diagonalizing only

@@ -1266,6 +1266,52 @@ end subroutine inidivcon
 ! To get O matrix from D&C
 !
 
+! DCLOCAL phase 3 (oneElecO) (ideas/quick_dnc_100k_audit): builds
+! invOneEOverlap (quick_divcon_module.f90), the weight the %o reseed
+! scatter (quick_oei_module.f90's get1e) needs to exactly reconstruct a
+! value that is identical across every covering fragment -- see that
+! array's declaration comment for why invDCOverlap is the wrong weight
+! for this. Counts, for every (Iblockatom,Jblockatom) pair, how many
+! (itt,jtt,jtt2) triples have DCLogic(itt,jtt,jtt2)==0 -- exactly the set
+! the reseed scatter sums over -- and takes 1/that count. DCLogic (and
+! dcsub/dcsubn/np) are already broadcast to every rank by this point
+! (mpi_setup_inidivcon), so this runs identically, redundantly, on every
+! rank rather than needing its own broadcast. Called once, lazily, from
+! Onedivided, the first consumer that needs it.
+subroutine BuildOneEWeight
+  use quick_divcon_module, only: np, dcsubn, dcsub, DCLogic, invDCOverlap, invOneEOverlap
+  implicit none
+  integer :: itt, jtt, jtt2, Iblockatom, Jblockatom, natomt
+  integer, allocatable :: cnt(:,:)
+
+  if (allocated(invOneEOverlap)) return
+
+  natomt = size(invDCOverlap,1)
+  allocate(cnt(natomt,natomt))
+  cnt = 0
+
+  do itt=1,np
+     do jtt=1,dcsubn(itt)
+        Iblockatom=dcsub(itt,jtt)
+        do jtt2=1,dcsubn(itt)
+           Jblockatom=dcsub(itt,jtt2)
+           if (DCLogic(itt,jtt,jtt2).eq.0) then
+              cnt(Iblockatom,Jblockatom) = cnt(Iblockatom,Jblockatom) + 1
+           endif
+        enddo
+     enddo
+  enddo
+
+  allocate(invOneEOverlap(natomt,natomt))
+  where (cnt .gt. 0)
+     invOneEOverlap = 1.0d0/dble(cnt)
+  elsewhere
+     invOneEOverlap = 0.0d0
+  end where
+
+  deallocate(cnt)
+end subroutine BuildOneEWeight
+
 subroutine Onedivided
   use quick_divcon_module, only: np, dcsubn, dcsub, OneDCSub, mpi_dc_fragn, mpi_dc_frag
   use quick_basis_module, only: quick_basis
@@ -1277,6 +1323,9 @@ subroutine Onedivided
   integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp
 
   integer :: ifrag, myrank
+
+   call BuildOneEWeight
+
    myrank = 0
 #ifdef MPIV
    if (bMPI) then
@@ -1297,9 +1346,15 @@ subroutine Onedivided
            do jxiao2=1,dcsubn(i)
               j2=dcsub(i,jxiao2)
               do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
+                 ! DCLOCAL phase 3 (oneElecO) (ideas/quick_dnc_100k_audit):
+                 ! reads %o, not %oneElecO. At every call site this runs
+                 ! right after the one-time Hcore build (get1e,
+                 ! quick_oei_module.f90), where the two hold identical
+                 ! values -- under the real oneElecO-skip gate, %oneElecO
+                 ! is never allocated at all, so %o is the only source.
                  Onedcsub(Kstart1+itemp-quick_basis%first_basis_function(j)+1,&
                         kstart2+jtemp-quick_basis%first_basis_function(j2)+1,ifrag) &
-                      =quick_qm_struct%oneElecO(itemp,jtemp)
+                      =quick_qm_struct%o(itemp,jtemp)
               enddo
               Kstart2=Kstart2+quick_basis%last_basis_function(j2)-quick_basis%first_basis_function(j2)+1
            enddo
@@ -1567,14 +1622,37 @@ end subroutine PBdcdivided
 !
 subroutine divideS
   use quick_divcon_module, only: np, dcsubn, dcsub, SMatrixDCSub, mpi_dc_fragn, mpi_dc_frag
-  use quick_basis_module, only: quick_basis
+  use quick_basis_module, only: quick_basis, itype, aexp, dcoeff, ncontract
   use quick_calculated_module, only: quick_qm_struct
+  use quick_method_module, only: quick_method
+  use quick_molspec_module, only: xyz
+  use quick_overlap_module, only: overlap, gpt
 #if defined(MPIV)
    use quick_mpi_module, only: bMPI, quick_comm_rank
 #endif
   implicit none
   integer :: i, kstart1, jxiao, j, itemp, kstart2, jxiao2, j2, jtemp
   integer :: ifrag, myrank
+  logical :: dcLocalSkipS
+  ! DCLOCAL phase 2 (S), real wiring locals -- used only under dcLocalSkipS.
+  integer :: Ibas, Jbas, ii, jj, kk, iang, jang, kang, Icon, Jcon, g_count, li, lj
+  double precision :: SJI, g_table(200), Px, Py, Pz, a, b, Ax, Ay, Az, Bx, By, Bz
+
+   ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): same gate as fullx's
+   ! dense-%s-skip (quick_overlap_module.f90) -- under it, quick_qm_struct%s
+   ! is not allocated, so it cannot be read here either. Computes each
+   ! SMatrixDCSub entry directly instead, replicating fullx's exact
+   ! integral formula and operation order (same convention: the lower
+   ! global basis index plays Ibas, the higher plays Jbas), restricted to
+   ! pairs within this fragment's own atom list -- validated bit-exact
+   ! against the dense build by the DCLOCALS diagnostic (CheckLocalSStage1,
+   ! below), on real data, before this real wiring was added.
+   dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+       .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+       .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+       .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+       .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+       .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
 
    myrank = 0
 #ifdef MPIV
@@ -1596,8 +1674,35 @@ subroutine divideS
            do jxiao2=1,dcsubn(i)
               j2=dcsub(i,jxiao2)
               do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
-                 Smatrixdcsub(Kstart1+itemp-quick_basis%first_basis_function(j)+1, &
-                    kstart2+jtemp-quick_basis%first_basis_function(j2)+1,ifrag)=quick_qm_struct%s(itemp,jtemp)
+                 li = Kstart1+itemp-quick_basis%first_basis_function(j)+1
+                 lj = kstart2+jtemp-quick_basis%first_basis_function(j2)+1
+                 if (.not. dcLocalSkipS) then
+                    Smatrixdcsub(li,lj,ifrag) = quick_qm_struct%s(itemp,jtemp)
+                 else
+                    Ibas = min(itemp,jtemp)
+                    Jbas = max(itemp,jtemp)
+                    ii = itype(1,Ibas); jj = itype(2,Ibas); kk = itype(3,Ibas)
+                    Bx = xyz(1,quick_basis%ncenter(Ibas))
+                    By = xyz(2,quick_basis%ncenter(Ibas))
+                    Bz = xyz(3,quick_basis%ncenter(Ibas))
+                    iang = itype(1,Jbas); jang = itype(2,Jbas); kang = itype(3,Jbas)
+                    g_count = iang+ii+jang+jj+kang+kk
+                    Ax = xyz(1,quick_basis%ncenter(Jbas))
+                    Ay = xyz(2,quick_basis%ncenter(Jbas))
+                    Az = xyz(3,quick_basis%ncenter(Jbas))
+
+                    SJI = 0.0d0
+                    do Icon=1,ncontract(Ibas)
+                       b = aexp(Icon,Ibas)
+                       do Jcon=1,ncontract(Jbas)
+                          a = aexp(Jcon,Jbas)
+                          call gpt(a,b,Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_count,g_table)
+                          SJI = SJI + dcoeff(Jcon,Jbas)*dcoeff(Icon,Ibas) * &
+                                overlap(a,b,iang,jang,kang,ii,jj,kk,Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_table)
+                       enddo
+                    enddo
+                    Smatrixdcsub(li,lj,ifrag) = SJI
+                 endif
               enddo
               Kstart2=Kstart2+quick_basis%last_basis_function(j2)-quick_basis%first_basis_function(j2)+1
            enddo
@@ -1606,6 +1711,125 @@ subroutine divideS
      enddo
   enddo
 end subroutine divideS
+
+!-------------------------------------------------------
+! CheckLocalSStage1 -- Track B phase 2 (S) diagnostic (see
+! ideas/quick_dnc_100k_audit). Gated by DCLOCALS. Read-only: recomputes
+! each fragment's local overlap block directly, via the identical integral
+! formula fullx uses (quick_overlap_module's overlap/gpt), restricted to
+! pairs within that fragment's own atom list -- instead of divideS's
+! extraction from the already-built dense quick_qm_struct%s -- and diffs
+! the two. This exists to confirm the restricted-loop computation
+! reproduces the same values before any production code is changed to
+! depend on it (i.e. before fullx's dense %s build or divideS's extraction
+! are touched).
+!
+! Unlike CheckLocalH1EStage1, no coverage check is needed here: overlap is
+! a genuinely 2-center, zero-cross-fragment-physics quantity (the audit's
+! section 5 -- "not disputed anywhere in the codebase"), so nothing is
+! lost by restricting to within-fragment pairs. The only open question is
+! whether the restricted computation itself is correct, which is exactly
+! what this checks.
+!
+! The nbasis-by-nbasis covered() mask below is diagnostic-scale only
+! (meant for the small/medium test systems this runs on), not something
+! to carry into the 100k-atom target.
+subroutine CheckLocalSStage1
+  use quick_divcon_module, only: np, dcsubn, dcsub, mpi_dc_fragn, mpi_dc_frag
+  use quick_basis_module, only: quick_basis, nbasis, itype, aexp, dcoeff, ncontract
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_molspec_module, only: xyz
+  use quick_overlap_module, only: overlap, gpt
+  use quick_files_module, only: iOutFile
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
+  implicit none
+
+  integer :: itt, ifrag, jxiao, j, itemp, jxiao2, j2, jtemp, myrank
+  integer :: Ibas, Jbas, ii, jj, kk, iang, jang, kang, Icon, Jcon, g_count
+  integer(kind=8) :: ncovered
+  double precision :: SJI, dmax, drms, candidate
+  double precision :: g_table(200), Px, Py, Pz
+  double precision :: a, b, Ax, Ay, Az, Bx, By, Bz
+  logical, allocatable :: covered(:,:)
+
+  allocate(covered(nbasis,nbasis))
+  covered = .false.
+
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+#endif
+
+  dmax = 0.0d0
+  drms = 0.0d0
+  ncovered = 0
+
+#ifdef MPIV
+  do ifrag=1, mpi_dc_fragn(myrank)
+     itt = mpi_dc_frag(myrank, ifrag)
+#else
+  do itt=1,np
+     ifrag=itt
+#endif
+     do jxiao=1,dcsubn(itt)
+        j=dcsub(itt,jxiao)
+        do itemp=quick_basis%first_basis_function(j),quick_basis%last_basis_function(j)
+           do jxiao2=1,dcsubn(itt)
+              j2=dcsub(itt,jxiao2)
+              do jtemp=quick_basis%first_basis_function(j2),quick_basis%last_basis_function(j2)
+                 if (.not. covered(itemp,jtemp)) then
+                    ! Same convention as fullx: compute with the lower
+                    ! global index playing Ibas, higher playing Jbas, so
+                    ! this is bit-for-bit the same sum fullx would have
+                    ! produced for this pair.
+                    Ibas = min(itemp,jtemp)
+                    Jbas = max(itemp,jtemp)
+
+                    ii = itype(1,Ibas); jj = itype(2,Ibas); kk = itype(3,Ibas)
+                    Bx = xyz(1,quick_basis%ncenter(Ibas))
+                    By = xyz(2,quick_basis%ncenter(Ibas))
+                    Bz = xyz(3,quick_basis%ncenter(Ibas))
+
+                    iang = itype(1,Jbas); jang = itype(2,Jbas); kang = itype(3,Jbas)
+                    g_count = iang+ii+jang+jj+kang+kk
+                    Ax = xyz(1,quick_basis%ncenter(Jbas))
+                    Ay = xyz(2,quick_basis%ncenter(Jbas))
+                    Az = xyz(3,quick_basis%ncenter(Jbas))
+
+                    SJI = 0.0d0
+                    do Icon=1,ncontract(Ibas)
+                       b = aexp(Icon,Ibas)
+                       do Jcon=1,ncontract(Jbas)
+                          a = aexp(Jcon,Jbas)
+                          call gpt(a,b,Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_count,g_table)
+                          SJI = SJI + dcoeff(Jcon,Jbas)*dcoeff(Icon,Ibas) * &
+                                overlap(a,b,iang,jang,kang,ii,jj,kk,Ax,Ay,Az,Bx,By,Bz,Px,Py,Pz,g_table)
+                       enddo
+                    enddo
+
+                    candidate = SJI
+                    drms = drms + (candidate - quick_qm_struct%s(itemp,jtemp))**2
+                    dmax = max(dmax, abs(candidate - quick_qm_struct%s(itemp,jtemp)))
+                    ncovered = ncovered + 1
+                    covered(itemp,jtemp) = .true.
+                 endif
+              enddo
+           enddo
+        enddo
+     enddo
+  enddo
+
+  if (ncovered > 0) drms = sqrt(drms / dble(ncovered))
+
+  write(iOutFile,'(" DCLOCALS CHECK (stage 1, direct-vs-dense): max|diff| = ",es10.3, &
+       &", rms = ",es10.3," over ",i0," fragment-local pairs on this rank")') dmax, drms, ncovered
+  call flush(iOutFile)
+
+  deallocate(covered)
+
+end subroutine CheckLocalSStage1
 
 !*******************************************************
 ! divideX
@@ -2003,3 +2227,429 @@ subroutine GatherCompactO(compactO, fragOffsetArr)
   write(error_unit,'(a)') '[COMPACT-O TRACE] GatherCompactO: folded into o, returning'
   flush(error_unit)
 end subroutine GatherCompactO
+
+
+!-----------------------------------------------------------------
+! DCLOCALFOCK diagnostic, Stage 1 of the Track B.1 plan (see
+! ideas/quick_dnc_100k_audit's Track B.1 section): validates that each
+! fragment's local Fock block, reconstructed directly from the compact
+! two-electron buffer plus a oneElecO (H_core) slice, matches what
+! Odivided extracts from the dense %o at this point in the cycle --
+! called from scf_operatordc right after GatherCompactO, before the CFMM
+! far-field add. Restricted by the caller to non-deltaO (full-rebuild)
+! cycles: get1e only resets %o to oneElecO when .not.deltaO (see
+! quick_oei_module.f90's "if (.not. deltaO) quick_qm_struct%o = oneElecO"),
+! so on a deltaO cycle %o instead carries the oSave/H_core history
+! restored on master only (scf_operatordc's deltaO branch) -- an
+! additional term this first check does not attempt to reconstruct, left
+! for a later stage rather than guessed at here.
+!
+! Read-only: calls Odivided for ground truth (safe to call early; the
+! later, real call in dnc_scf.f90 simply overwrites Odcsub again once the
+! full dense %o, CFMM included, is ready) and changes no SCF output.
+!-----------------------------------------------------------------
+! Reconstructs the dense one-electron (Hcore) matrix from the fragment-local
+! OneDCSub cache, exactly the same invOneEOverlap-weighted scatter get1e's
+! own regular-cycle reseed uses (quick_oei_module.f90) -- needed because,
+! once dcLocalSkipOne (Phase 3) is really active, dense quick_qm_struct%
+! oneElecO is never allocated, so CheckLocalFockStage1/2 can no longer read
+! it as ground truth the way they did when they were first written (before
+! Phase 3's real wiring existed). This is diagnostic-only scratch: unlike
+! the real SCF path, it is fine to pay for one dense nbasis x nbasis array
+! here, since this check does not run every cycle.
+subroutine BuildLocalOneElecDense(tempOneE)
+  use quick_basis_module, only: nbasis, quick_basis
+  use quick_divcon_module, only: np, dcsubn, dcsub, DCLogic, OneDCSub, invOneEOverlap, &
+      mpi_dc_fragn, mpi_dc_frag
+  ! Temporary verification addition (§18.4 stage-1 diagnostic, ideas/
+  ! quick_dnc_100k_audit): this subroutine's accumulation loop below only
+  ! ever summed DCLogic==0 blocks, the same condition gapCovered (quick_oei_
+  ! module.f90) uses to decide which pairs have NO covering fragment at all
+  ! -- i.e. tempOneE was, by construction, missing the gap-pair restore the
+  ! real production Hcore reseed applies. Testing whether applying that same
+  ! restore here closes the RESIDUEBASIS DCLOCALFOCK CHECK mismatch (2.744e-
+  ! 3, job 7512132) -- if it does, the two-electron compactO buffer itself
+  ! was never wrong; only this diagnostic's separately-built ground truth was
+  ! stale relative to §17's gap-pair fix.
+  use quick_oei_module, only: gapI, gapJ, gapVal, gapN
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
+  implicit none
+
+  double precision, intent(out) :: tempOneE(nbasis,nbasis)
+  integer :: itt, ifrag, jtt, jtt2, Iblockatom, Jblockatom, itemp, jtemp, Kstart1, Kstart2, myrank, gn
+
+  tempOneE = 0.0d0
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+  do ifrag=1, mpi_dc_fragn(myrank)
+     itt = mpi_dc_frag(myrank, ifrag)
+#else
+  do itt=1,np
+     ifrag=itt
+#endif
+     Kstart1=0
+     do jtt=1,dcsubn(itt)
+        Iblockatom=dcsub(itt,jtt)
+        do itemp=quick_basis%first_basis_function(Iblockatom),quick_basis%last_basis_function(Iblockatom)
+           Kstart2=0
+           do jtt2=1,dcsubn(itt)
+              Jblockatom=dcsub(itt,jtt2)
+              if(DCLogic(itt,jtt,jtt2).eq.0)then
+                 do jtemp=quick_basis%first_basis_function(Jblockatom),quick_basis%last_basis_function(Jblockatom)
+                    tempOneE(itemp,jtemp) = tempOneE(itemp,jtemp) + &
+                          invOneEOverlap(Iblockatom,Jblockatom)* &
+                          OneDCSub(Kstart1+itemp-quick_basis%first_basis_function(Iblockatom)+1, &
+                          Kstart2+jtemp-quick_basis%first_basis_function(Jblockatom)+1,ifrag)
+                 enddo
+              endif
+              Kstart2=Kstart2+quick_basis%last_basis_function(Jblockatom)-quick_basis%first_basis_function(Jblockatom)+1
+           enddo
+        enddo
+        Kstart1=Kstart1+quick_basis%last_basis_function(Iblockatom)-quick_basis%first_basis_function(Iblockatom)+1
+     enddo
+  enddo
+
+  ! Verification restore -- see this subroutine's header comment. Mirrors
+  ! quick_oei_module.f90's own gap-pair restore onto the real dense %o.
+  do gn=1,gapN
+     tempOneE(gapI(gn),gapJ(gn)) = gapVal(gn)
+  enddo
+end subroutine BuildLocalOneElecDense
+
+
+subroutine CheckLocalFockStage1(compactO, fragOffsetArr)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC, Odcsub, mpi_dc_fragn, mpi_dc_frag
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_method_module, only: quick_method
+  use quick_files_module, only: iOutFile
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
+  implicit none
+
+  double precision, intent(in) :: compactO(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+
+  integer :: itt, ifrag, nb, base, jxiao, j, itemp, li, jxiao2, j2, jtemp2, lj, kstart1, kstart2, myrank, ndiff
+  double precision :: candidate, dmax, drms
+  double precision, allocatable :: tempOneE(:,:)
+  logical :: dcLocalSkipOne
+
+  dcLocalSkipOne = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+      .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+      .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+      .not.quick_method%sadmo .and. &
+      .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+      .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+  if (dcLocalSkipOne) then
+     allocate(tempOneE(nbasis,nbasis))
+     call BuildLocalOneElecDense(tempOneE)
+  endif
+
+  call Odivided
+
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+#endif
+
+  dmax = 0.0d0
+  drms = 0.0d0
+  ndiff = 0
+
+#ifdef MPIV
+  do ifrag = 1, mpi_dc_fragn(myrank)
+     itt = mpi_dc_frag(myrank, ifrag)
+#else
+  do itt = 1, np
+     ifrag = itt
+#endif
+     nb = nBasisDC(itt)
+     base = fragOffsetArr(itt-1)
+     kstart1 = 0
+     do jxiao = 1, dcsubn(itt)
+        j = dcsub(itt,jxiao)
+        do itemp = quick_basis%first_basis_function(j), quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2 = 0
+           do jxiao2 = 1, dcsubn(itt)
+              j2 = dcsub(itt,jxiao2)
+              do jtemp2 = quick_basis%first_basis_function(j2), quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp2 - quick_basis%first_basis_function(j2) + 1
+                 if (dcLocalSkipOne) then
+                    candidate = compactO(base + (lj-1)*nb + li) + tempOneE(itemp,jtemp2)
+                 else
+                    candidate = compactO(base + (lj-1)*nb + li) + quick_qm_struct%oneElecO(itemp,jtemp2)
+                 endif
+                 drms = drms + (candidate - Odcsub(li,lj,ifrag))**2
+                 dmax = max(dmax, abs(candidate - Odcsub(li,lj,ifrag)))
+                 ndiff = ndiff + 1
+              enddo
+              kstart2 = kstart2 + quick_basis%last_basis_function(j2) - quick_basis%first_basis_function(j2) + 1
+           enddo
+        enddo
+        kstart1 = kstart1 + quick_basis%last_basis_function(j) - quick_basis%first_basis_function(j) + 1
+     enddo
+  enddo
+
+  if (allocated(tempOneE)) deallocate(tempOneE)
+
+  if (ndiff > 0) drms = sqrt(drms / dble(ndiff))
+  write(iOutFile,'(" DCLOCALFOCK CHECK (stage 1, pre-CFMM, full-rebuild cycle): max|diff| = ",es10.3, &
+       &", rms = ",es10.3," over ",i0," local pairs on this rank")') dmax, drms, ndiff
+  call flush(iOutFile)
+
+end subroutine CheckLocalFockStage1
+
+!-----------------------------------------------------------------
+! DCLOCALFOCK diagnostic, Stage 2 of the Track B.1 plan (see
+! ideas/quick_dnc_100k_audit's Track B.1 section): extends Stage 1 to
+! cover the CFMM far-field add. Stage 1 already confirmed (to ~1e-14)
+! that compactO(block) + oneElecO(block) matches Odivided's extraction of
+! %o taken BEFORE dnc_cfmm_end's call to cfmm_jfar. This stage adds, to
+! that same local block, the local slice of the dense far-field delta
+! (%o AFTER cfmm_jfar minus %o BEFORE it, passed in as oBeforeFar) and
+! compares the sum against Odivided's extraction of the FINAL %o (far
+! field included) -- using the exact same local-index construction
+! (kstart1/kstart2/li/lj) that GatherCompactO and Stage 1 use. A clean
+! match here means the far-field delta can be sliced by fragment-local
+! block with no off-diagonal/cross-fragment surprise, which is the
+! prerequisite for ever adding it directly onto the compact per-fragment
+! buffer instead of the dense nbasis x nbasis matrix in a real rewrite.
+!
+! Called from dnc_cfmm_end (an internal subroutine of scf_operatordc,
+! dnc_scf_operator.f90), master rank only -- cfmm_jfar's far-field add is
+! itself master-only, so there is nothing to check on other ranks. Same
+! non-deltaO/compact-O-active restriction as Stage 1, applied by the
+! caller.
+!
+! Read-only: calls Odivided again for ground truth (harmless re-extract,
+! see Stage 1's header) and changes no SCF output.
+!-----------------------------------------------------------------
+subroutine CheckLocalFockStage2(compactO, fragOffsetArr, oBeforeFar)
+  use quick_divcon_module, only: np, dcsubn, dcsub, nBasisDC, Odcsub, mpi_dc_fragn, mpi_dc_frag
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_method_module, only: quick_method
+  use quick_files_module, only: iOutFile
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
+  implicit none
+
+  double precision, intent(in) :: compactO(*)
+  integer, intent(in) :: fragOffsetArr(0:np)
+  double precision, intent(in) :: oBeforeFar(nbasis,nbasis)
+
+  integer :: itt, ifrag, nb, base, jxiao, j, itemp, li, jxiao2, j2, jtemp2, lj, kstart1, kstart2, myrank, ndiff
+  double precision :: candidate, farDelta, dmax, drms
+  double precision, allocatable :: tempOneE(:,:)
+  logical :: dcLocalSkipOne
+
+  dcLocalSkipOne = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+      .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+      .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+      .not.quick_method%sadmo .and. &
+      .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+      .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+  if (dcLocalSkipOne) then
+     allocate(tempOneE(nbasis,nbasis))
+     call BuildLocalOneElecDense(tempOneE)
+  endif
+
+  call Odivided
+
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+#endif
+
+  dmax = 0.0d0
+  drms = 0.0d0
+  ndiff = 0
+
+#ifdef MPIV
+  do ifrag = 1, mpi_dc_fragn(myrank)
+     itt = mpi_dc_frag(myrank, ifrag)
+#else
+  do itt = 1, np
+     ifrag = itt
+#endif
+     nb = nBasisDC(itt)
+     base = fragOffsetArr(itt-1)
+     kstart1 = 0
+     do jxiao = 1, dcsubn(itt)
+        j = dcsub(itt,jxiao)
+        do itemp = quick_basis%first_basis_function(j), quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2 = 0
+           do jxiao2 = 1, dcsubn(itt)
+              j2 = dcsub(itt,jxiao2)
+              do jtemp2 = quick_basis%first_basis_function(j2), quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp2 - quick_basis%first_basis_function(j2) + 1
+                 farDelta = quick_qm_struct%o(itemp,jtemp2) - oBeforeFar(itemp,jtemp2)
+                 if (dcLocalSkipOne) then
+                    candidate = compactO(base + (lj-1)*nb + li) + tempOneE(itemp,jtemp2) + farDelta
+                 else
+                    candidate = compactO(base + (lj-1)*nb + li) + quick_qm_struct%oneElecO(itemp,jtemp2) + farDelta
+                 endif
+                 drms = drms + (candidate - Odcsub(li,lj,ifrag))**2
+                 dmax = max(dmax, abs(candidate - Odcsub(li,lj,ifrag)))
+                 ndiff = ndiff + 1
+              enddo
+              kstart2 = kstart2 + quick_basis%last_basis_function(j2) - quick_basis%first_basis_function(j2) + 1
+           enddo
+        enddo
+        kstart1 = kstart1 + quick_basis%last_basis_function(j) - quick_basis%first_basis_function(j) + 1
+     enddo
+  enddo
+
+  if (allocated(tempOneE)) deallocate(tempOneE)
+
+  if (ndiff > 0) drms = sqrt(drms / dble(ndiff))
+  write(iOutFile,'(" DCLOCALFOCK CHECK (stage 2, post-CFMM far-field add): max|diff| = ",es10.3, &
+       &", rms = ",es10.3," over ",i0," local pairs on this rank")') dmax, drms, ndiff
+  call flush(iOutFile)
+
+end subroutine CheckLocalFockStage2
+
+!-----------------------------------------------------------------
+! DCLOCALH1E diagnostic, Stage 1 of the Track B.2 plan (see
+! ideas/quick_dnc_100k_audit's Track B.2 section): oneElecO (H_core) is
+! cached once per job as a dense nbasis x nbasis array (get1e.f90) and
+! restored into %o every later non-deltaO cycle via a straight array
+! copy. A real Track B.2 rewrite would instead cache it compactly, per
+! fragment (OneDCSub, already declared in quick_divcon_module and
+! already populated by the existing but currently-unused Onedivided
+! extraction -- see the commented-out debug dump in dnc_scf.f90), and
+! restore %o from that compact cache -- never holding the dense
+! oneElecO array at all.
+!
+! Before trusting that, two things need checking, and this diagnostic
+! checks both on real data:
+!
+! 1) Round-trip correctness: scatter OneDCSub back using the same
+!    kstart1/kstart2/li/lj local-index construction Onedivided itself
+!    uses, and diff the result against the real oneElecO over exactly
+!    the pairs some fragment actually covers. This should be an EXACT
+!    match (not just close): no arithmetic happens in either direction,
+!    only index bookkeeping, so any nonzero diff here means the loop
+!    nest itself is wrong, not a tolerance problem.
+!
+! 2) Coverage: oneElecO is NOT restricted to fragment-local pairs the
+!    way the compact two-electron buffer is -- kineticO (and attrashell,
+!    on the CPU/non-compact-O path) compute it for literally every
+!    (i,j) pair in the system, fragment membership or not. A
+!    compact-only cache would read these "uncovered" pairs as zero.
+!    That is only safe if the reassembled density is ALSO exactly zero
+!    there (DnC's density reassembly -- see fermiSCF/Pdcsub -- is itself
+!    strictly block-local to fragment overlaps, so this is expected, but
+!    checked here rather than assumed): this also reports the largest
+!    |oneElecO| and |dense| found outside fragment coverage, and the
+!    E1e-style energy contribution (sum of dense*oneElecO) from exactly
+!    those uncovered pairs. A near-zero energy contribution there means
+!    a compact-only oneElecO loses nothing that the energy expression
+!    (or any per-fragment-local use of %o) actually consumes, regardless
+!    of what oneElecO's own value happens to be at those pairs.
+!
+! Called once per job (same timing Onedivided would run at: right after
+! oneElecO is cached in get1e.f90, inside the bCalc1e branch, both the
+! serial-master and MPI branches). Read-only: changes no SCF output.
+!-----------------------------------------------------------------
+subroutine CheckLocalH1EStage1
+  use quick_divcon_module, only: np, dcsubn, dcsub, OneDCSub, mpi_dc_fragn, mpi_dc_frag
+  use quick_basis_module, only: quick_basis, nbasis
+  use quick_calculated_module, only: quick_qm_struct
+  use quick_files_module, only: iOutFile
+#if defined(MPIV)
+  use quick_mpi_module, only: bMPI, quick_comm_rank
+#endif
+  implicit none
+
+  integer :: itt, ifrag, jxiao, j, itemp, li, jxiao2, j2, jtemp2, lj, kstart1, kstart2, myrank
+  integer(kind=8) :: ncovered, ntotal
+  double precision :: dmax, drms, candidate
+  double precision :: offmax_one, offmax_dense, offenergy
+  logical, allocatable :: covered(:,:)
+
+  call Onedivided
+
+  allocate(covered(nbasis,nbasis))
+  covered = .false.
+
+  myrank = 0
+#ifdef MPIV
+  if (bMPI) myrank = quick_comm_rank
+#endif
+
+  dmax = 0.0d0
+  drms = 0.0d0
+  ncovered = 0
+
+#ifdef MPIV
+  do ifrag = 1, mpi_dc_fragn(myrank)
+     itt = mpi_dc_frag(myrank, ifrag)
+#else
+  do itt = 1, np
+     ifrag = itt
+#endif
+     kstart1 = 0
+     do jxiao = 1, dcsubn(itt)
+        j = dcsub(itt,jxiao)
+        do itemp = quick_basis%first_basis_function(j), quick_basis%last_basis_function(j)
+           li = kstart1 + itemp - quick_basis%first_basis_function(j) + 1
+           kstart2 = 0
+           do jxiao2 = 1, dcsubn(itt)
+              j2 = dcsub(itt,jxiao2)
+              do jtemp2 = quick_basis%first_basis_function(j2), quick_basis%last_basis_function(j2)
+                 lj = kstart2 + jtemp2 - quick_basis%first_basis_function(j2) + 1
+                 if (.not. covered(itemp,jtemp2)) then
+                    candidate = OneDCSub(li,lj,ifrag)
+                    drms = drms + (candidate - quick_qm_struct%oneElecO(itemp,jtemp2))**2
+                    dmax = max(dmax, abs(candidate - quick_qm_struct%oneElecO(itemp,jtemp2)))
+                    ncovered = ncovered + 1
+                    covered(itemp,jtemp2) = .true.
+                 endif
+              enddo
+              kstart2 = kstart2 + quick_basis%last_basis_function(j2) - quick_basis%first_basis_function(j2) + 1
+           enddo
+        enddo
+        kstart1 = kstart1 + quick_basis%last_basis_function(j) - quick_basis%first_basis_function(j) + 1
+     enddo
+  enddo
+
+  if (ncovered > 0) drms = sqrt(drms / dble(ncovered))
+
+  offmax_one = 0.0d0
+  offmax_dense = 0.0d0
+  offenergy = 0.0d0
+  do jtemp2 = 1, nbasis
+     do itemp = 1, nbasis
+        if (.not. covered(itemp,jtemp2)) then
+           offmax_one = max(offmax_one, abs(quick_qm_struct%oneElecO(itemp,jtemp2)))
+           offmax_dense = max(offmax_dense, abs(quick_qm_struct%dense(itemp,jtemp2)))
+           offenergy = offenergy + quick_qm_struct%dense(itemp,jtemp2)*quick_qm_struct%oneElecO(itemp,jtemp2)
+        endif
+     enddo
+  enddo
+
+  ntotal = int(nbasis,8)*int(nbasis,8)
+
+  write(iOutFile,'(" DCLOCALH1E CHECK (stage 1, round trip): max|diff| = ",es10.3, &
+       &", rms = ",es10.3," over ",i0," fragment-covered pairs on this rank")') dmax, drms, ncovered
+  write(iOutFile,'(" DCLOCALH1E CHECK (stage 1, coverage, on this rank): ",i0," of ",i0," pairs (",f6.2, &
+       &"%) are outside any fragment local block; there max|oneElecO| = ",es10.3, &
+       &", max|dense| = ",es10.3,", sum(dense*oneElecO) = ",es12.4)') &
+       ntotal - ncovered, ntotal, 100.0d0*dble(ntotal - ncovered)/dble(ntotal), &
+       offmax_one, offmax_dense, offenergy
+  call flush(iOutFile)
+
+  deallocate(covered)
+
+end subroutine CheckLocalH1EStage1

@@ -21,7 +21,7 @@
      use quick_cutoff_module, only: cshell_density_cutoff
      use quick_dnc_screen_module, only: scr_on, scr_update, scr_check, screen_check_on
      use quick_eri_cshell_module, only: getCshellEriDC, getCshellEriEnergy, getCshellEriDCPairs
-     use quick_oei_module, only:get1eEnergy,get1e
+     use quick_oei_module, only:get1eEnergy,get1e,bCalc1e
      use quick_shellpair_module, only: quick_spl
      use quick_dnc_pattern_module, only: patP, patF, dnc_patterns_setup, dnc_pattern_find
      use quick_files_module, only: iOutFile
@@ -187,6 +187,14 @@
               call gpu_download_compact_o(GPUCompactOBuf)
               call gpu_release_compact_o()
               call GatherCompactO(GPUCompactOBuf, GPUFragOffset)
+
+              ! DCLOCALFOCK diagnostic, Track B.1 Stage 1 (see
+              ! ideas/quick_dnc_100k_audit): read-only, changes no SCF
+              ! output. Restricted to non-deltaO cycles -- see
+              ! CheckLocalFockStage1's header comment for why.
+              if (quick_method%dcLocalFock .and. .not. deltaO) then
+                 call CheckLocalFockStage1(GPUCompactOBuf, GPUFragOffset)
+              endif
            endif
 
            ! QUICK_CFMM: skip off again; the far-field J goes into the dense
@@ -492,6 +500,10 @@
 #ifdef MPIV
      integer :: ierr
 #endif
+#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
+     logical :: doStage2Check
+     double precision, allocatable :: oBeforeFar(:,:)
+#endif
 
      if (.not. cfmm_prod) return
      cfmm_filter = .false.
@@ -504,10 +516,37 @@
      ! The rank results are summed into the master's Fock matrix, so the
      ! far field (from the full density, held by every rank) is added once.
      if (.not. master) return
+
+#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
+     ! DCLOCALFOCK diagnostic, Track B.1 Stage 2 (see
+     ! ideas/quick_dnc_100k_audit): snapshot O just before the far-field
+     ! add so CheckLocalFockStage2 can isolate cfmm_jfar's own
+     ! contribution below. Same gate as Stage 1's call in scf_operatordc
+     ! above, repeated here since this subroutine has no caller-side flag
+     ! of its own to lean on.
+     doStage2Check = quick_method%dcLocalFock .and. .not. deltaO .and. &
+          quick_method%DivCon .and. quick_method%densdiis .and. &
+          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+          .not.quick_method%grad .and. .not.quick_method%opt .and. &
+          .not.quick_method%freq .and. GPUUseCompactO
+     if (doStage2Check) then
+        allocate(oBeforeFar(nbasis,nbasis))
+        oBeforeFar = quick_qm_struct%o
+     endif
+#endif
+
      call cpu_time(t0)
      ! added straight into the Fock matrix (no nbasis x nbasis temporary)
      call cfmm_jfar(quick_qm_struct%dense, cfmm_lmax, quick_qm_struct%o, add=.true.)
      call cpu_time(t1)
+
+#if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV
+     if (doStage2Check) then
+        call CheckLocalFockStage2(GPUCompactOBuf, GPUFragOffset, oBeforeFar)
+        deallocate(oBeforeFar)
+     endif
+#endif
+
      pmax = cfmm_pout(quick_qm_struct%dense)
      write(cnq,'(i0)') nqsum
 #if defined CUDA || defined CUDA_MPIV || defined HIP || defined HIP_MPIV

@@ -246,20 +246,41 @@ contains
 
        type (quick_qm_struct_type) self
 
+       ! DCLOCAL phase 1 (ideas/quick_dnc_100k_audit): for single-point
+       ! DnC+DENSDIIS, %x/%vec/%oldvec (and the beta equivalent %oldvecb) are
+       ! the whole-system orthogonalization transform and eigenvectors --
+       ! already provably unused on this path even before DCLOCAL
+       ! (quick_overlap_module.f90's fullX skip already left them zeroed;
+       ! DivideX builds XDCSub directly from SMatrixDCSub and never reads
+       ! %x; the per-fragment diagonalization writes evalDCSub/coDCSub,
+       ! never these global arrays). DCLOCAL goes one step further and
+       ! skips allocating them at all, not just filling them.
+       ! %co/%cob/%E/%Eb deliberately keep their old behavior here:
+       ! dnc_scf.f90 and dnc_uscf.f90 broadcast all four every SCF cycle
+       ! regardless of whether DnC ever puts anything real in them, so
+       ! leaving them unallocated would break those existing broadcasts --
+       ! that is a separate, later cleanup, not part of this change.
+       logical :: dcLocalSkipFullx
+       dcLocalSkipFullx = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+           .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+           .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq
+
        ! alpha fields
        if(self%NBSuse.ne.self%nbasis) then
            if(.not. allocated(self%oeff)) allocate(self%oeff(self%NBSuse,self%NBSuse))
            self%oeff = 0.0d0
        endif
-       if(.not. allocated(self%x))      allocate(self%x(self%nbasis,self%NBSuse))
-       if(.not. allocated(self%vec))    allocate(self%vec(self%NBSuse,self%NBSuse))
-       if(.not. allocated(self%oldvec)) allocate(self%oldvec(self%NBSuse,self%NBSuse))
+       if (.not. dcLocalSkipFullx) then
+          if(.not. allocated(self%x))      allocate(self%x(self%nbasis,self%NBSuse))
+          if(.not. allocated(self%vec))    allocate(self%vec(self%NBSuse,self%NBSuse))
+          if(.not. allocated(self%oldvec)) allocate(self%oldvec(self%NBSuse,self%NBSuse))
+
+          self%x      = 0.0d0
+          self%vec    = 0.0d0
+          self%oldvec = 0.0d0
+       endif
        if(.not. allocated(self%co))     allocate(self%co(self%nbasis,self%NBSuse))
        if(.not. allocated(self%E))      allocate(self%E(self%NBSuse))
-
-       self%x      = 0.0d0
-       self%vec    = 0.0d0
-       self%oldvec = 0.0d0
        self%co     = 0.0d0
        self%E      = 0.0d0
 
@@ -272,11 +293,12 @@ contains
           endif
           if(.not. allocated(self%cob))     allocate(self%cob(self%nbasis,self%NBSuse))
           if(.not. allocated(self%Eb))      allocate(self%Eb(self%NBSuse))
-          if(.not. allocated(self%oldvecb)) allocate(self%oldvecb(self%NBSuse,self%NBSuse))
-
           self%cob     = 0.0d0
           self%Eb      = 0.0d0
-          self%oldvecb = 0.0d0
+          if (.not. dcLocalSkipFullx) then
+             if(.not. allocated(self%oldvecb)) allocate(self%oldvecb(self%NBSuse,self%NBSuse))
+             self%oldvecb = 0.0d0
+          endif
        endif
 
    end subroutine
@@ -302,14 +324,47 @@ contains
 
       type (quick_qm_struct_type) self
 
+      logical :: dcLocalSkipS, dcLocalSkipOne
+
       nbasis=self%nbasis
       natom=quick_molspec%natom
       nelec=quick_molspec%nelec
       nelecb=quick_molspec%nelecb
 
+      ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): same gate as
+      ! quick_overlap_module.f90's fullx, which skips building %s under it
+      ! -- DivideS (inidivcon.f90) fills Smatrixdcsub directly instead, so
+      ! %s is never read either, and need not be allocated at all. Kept as
+      ! a separate, identically-worded condition here rather than a shared
+      ! helper, matching how dcLocalSkipFullx above does the same for
+      ! %x/%vec/%oldvec: this subroutine runs once, before DnC's own
+      ! fragment setup even exists, so quick_method's flags (set by then,
+      ! from keyword parsing) are the only thing it can gate on.
+      dcLocalSkipS = quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+          .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+          .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+          .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+          .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata
+
+      ! DCLOCAL phase 3 (oneElecO) (ideas/quick_dnc_100k_audit): same gate,
+      ! kept as its own named condition since a later phase's exclusion
+      ! list need not stay identical to S's. %o itself is still allocated
+      ! below -- it is needed dense every cycle regardless of this phase --
+      ! the save here is the SECOND permanent dense copy. get1e (quick_oei_
+      ! module.f90) still builds %o densely once via kineticO/attrashell as
+      ! before; Onedivided (inidivcon.f90) now extracts OneDCSub from that
+      ! one-time %o instead of from a separately-cached %oneElecO, and
+      ! %oneElecO is never allocated at all under this gate.
+      dcLocalSkipOne = dcLocalSkipS
+
       ! those matrices is necessary for all calculation or the basic of other calculation
-      if(.not. allocated(self%s)) allocate(self%s(nbasis,nbasis))
-      if(.not. allocated(self%oneElecO)) allocate(self%oneElecO(nbasis,nbasis))
+      if (.not. dcLocalSkipS) then
+         if(.not. allocated(self%s)) allocate(self%s(nbasis,nbasis))
+      endif
+      if (.not. dcLocalSkipOne) then
+         if(.not. allocated(self%oneElecO)) allocate(self%oneElecO(nbasis,nbasis))
+      endif
       if(.not. allocated(self%o)) allocate(self%o(nbasis,nbasis))
       if(.not. allocated(self%oSave)) allocate(self%oSave(nbasis,nbasis))
       if(.not. allocated(self%dense)) allocate(self%dense(nbasis,nbasis))
@@ -618,8 +673,18 @@ contains
       nelec=quick_molspec%nelec
       nelecb=quick_molspec%nelecb
 
-      call zeroMatrix(self%s,nbasis)
-      call zeroMatrix(self%oneElecO,nbasis)
+      ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): %s is not
+      ! allocated under the real S-skip gate (allocate_quick_qm_struct,
+      ! above) -- guard by allocation state directly, rather than
+      ! re-deriving that gate's exact condition here too (found via a
+      ! SIGSEGV in this exact call, from getMol.f90, that none of the
+      ! other guarded sites caught: this routine is called separately from
+      ! allocate_quick_qm_struct and was not among the sites checked before
+      ! this bug was found).
+      if (allocated(self%s)) call zeroMatrix(self%s,nbasis)
+      ! DCLOCAL phase 3 (oneElecO): same -- not allocated under
+      ! dcLocalSkipOne (allocate_quick_qm_struct, above).
+      if (allocated(self%oneElecO)) call zeroMatrix(self%oneElecO,nbasis)
       call zeroMatrix(self%o,nbasis)
       call zeroMatrix(self%oSave,nbasis)
       call zeroMatrix(self%dense,nbasis)

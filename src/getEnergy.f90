@@ -207,8 +207,28 @@ subroutine getEnergy(isGuess, ierr)
 
       if(.not. master) call allocate_quick_qm_struct_fullx(quick_qm_struct)
 
-      call MPI_BCAST(quick_qm_struct%s,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
-      call MPI_BCAST(quick_qm_struct%x,nbasis*NBSuse,mpi_double_precision,0,quick_comm,quick_mpi_error)
+      ! DCLOCAL phase 2 (S) (ideas/quick_dnc_100k_audit): quick_qm_struct%s
+      ! is never allocated under this gate (see allocate_quick_qm_struct,
+      ! quick_calculated_module.f90, and fullx's matching gate,
+      ! quick_overlap_module.f90) -- broadcasting into it would touch
+      ! unallocated memory on every rank. Mirror that same gate here.
+      if (.not.(quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+          .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+          .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+          .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+          .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata)) then
+         call MPI_BCAST(quick_qm_struct%s,nbasis*nbasis,mpi_double_precision,0,quick_comm,quick_mpi_error)
+      endif
+      ! DCLOCAL phase 1 (ideas/quick_dnc_100k_audit): quick_qm_struct%x is
+      ! never allocated under this gate (see allocate_quick_qm_struct_fullx,
+      ! quick_calculated_module.f90) -- broadcasting it would touch
+      ! unallocated memory on every rank. Mirror that same gate here.
+      if (.not.(quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+          .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq)) then
+         call MPI_BCAST(quick_qm_struct%x,nbasis*NBSuse,mpi_double_precision,0,quick_comm,quick_mpi_error)
+      endif
       call MPI_BCAST(quick_qm_struct%Ecore,1,mpi_double_precision,0,quick_comm,quick_mpi_error)
    endif
    !-------------- END MPI / ALL NODES ------------------------------
@@ -216,6 +236,21 @@ subroutine getEnergy(isGuess, ierr)
 
    if (quick_method%DivCon .or. quick_method%dcmp2only) then
       call DivideS
+      ! DCLOCALS diagnostic, Track B phase 2 (see ideas/quick_dnc_100k_audit):
+      ! read-only, changes no SCF output. Valid for any DnC job (S's
+      ! restricted-loop computation does not depend on densdiis/GPU/CFMM the
+      ! way the DCLOCALFOCK/DCLOCALH1E checks did), so this is gated only by
+      ! DivCon -- see CheckLocalSStage1's header comment for why. Superseded
+      ! once DCLOCAL's real S-skip is active (same gate as fullx's and
+      ! DivideS's own dense-%s-skip): quick_qm_struct%s is not allocated
+      ! then, so this diagnostic cannot read it to compare against.
+      if (quick_method%dcLocalS .and. .not.( &
+          quick_method%DivCon .and. quick_method%densdiis .and. quick_method%dcLocal .and. &
+          .not.quick_method%dcmp2only .and. .not.quick_method%MP2 .and. &
+          .not.quick_method%grad .and. .not.quick_method%opt .and. .not.quick_method%freq .and. &
+          .not.quick_method%cfmm .and. .not.quick_method%sadmo .and. &
+          .not.(quick_method%MFCC .and. quick_method%mfccpure) .and. &
+          .not.quick_method%unrst .and. .not.quick_method%dipole .and. .not.quick_method%writeqmdata )) call CheckLocalSStage1
       call DivideX
       call PDCDivided
       if (quick_method%UNRST) then
